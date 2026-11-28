@@ -1,0 +1,10 @@
+{$FW_DOMAIN} {
+    header {
+        Strict-Transport-Security "max-age=86400"
+        -Server
+    }
+    request_body {
+        max_size 128KB
+    }
+    reverse_proxy 127.0.0.1:8790
+}
