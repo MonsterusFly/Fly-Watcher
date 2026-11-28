@@ -16,7 +16,7 @@ class Runtime:
         self.rid, self.kind, self.directory = rid, kind, directory
         self.display = f":{number}"
         self.env = dict(os.environ, DISPLAY=self.display, HOME=str(directory))
-        self.x = self.browser = None
+        self.x = self.browser = self.wm = None
         self.lock = asyncio.Lock()
         self.last_used = time.monotonic()
         self.frame = b""
@@ -51,6 +51,7 @@ class Runtime:
 
     async def stop(self):
         await self.stop_process(self.browser)
+        await self.stop_process(self.wm)
         await self.stop_process(self.x)
         self.browser = self.x = None
         self.frame = b""
@@ -70,19 +71,25 @@ class Runtime:
             else:
                 await self.stop()
                 raise RuntimeError("Virtual display failed to start")
+            self.wm = await self.spawn("openbox")
+            await asyncio.sleep(.2)
         if self.browser is None or self.browser.returncode is not None:
             profile = str(self.directory / "profile")
             Path(profile).mkdir(exist_ok=True)
             if self.kind == "firefox":
-                args = ["firefox-esr", "--no-remote", "--profile", profile, "--kiosk", "about:blank"]
+                args = ["firefox-esr", "--no-remote", "--profile", profile, "about:blank"]
             else:
                 args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
                         "--disable-gpu", "--user-data-dir="+profile, "--kiosk", "about:blank"]
             self.browser = await self.spawn(*args)
             log.info("Started %s for room %s", self.kind, self.rid)
-            await asyncio.sleep(.3)
+            await asyncio.sleep(.8)
             if self.browser.returncode is not None:
                 raise RuntimeError("Browser exited; inspect container logs")
+            try:
+                await self.command("xdotool", "key", "alt+F10") if self.kind == "firefox" else None
+            except RuntimeError:
+                pass
 
     async def capture(self):
         async with self.lock:
