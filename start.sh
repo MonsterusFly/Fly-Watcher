@@ -15,4 +15,4 @@ if pulseaudio --start --exit-idle-time=-1 --log-target=stderr; then
 else
     echo "WARNING: PulseAudio startup failed; starting web service anyway" >&2
 fi
-exec uvicorn app:app --host 0.0.0.0 --port 8790
+exec uvicorn app:app --host "${FW_BIND_HOST:-0.0.0.0}" --port 8790 --proxy-headers --forwarded-allow-ips=127.0.0.1 --ws-max-size 16384
