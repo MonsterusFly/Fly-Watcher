@@ -3,7 +3,7 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10131c;color:#edf0f8;font:15px system-ui,sans-serif}header,main{max-width:1200px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center}h1{margin:0;letter-spacing:.06em}small,p{color:#aab2c7}section,aside{background:#1b2030;border:1px solid #32394c;border-radius:12px;padding:18px;margin-bottom:16px}input,select,button{font:inherit;padding:10px;border:1px solid #46506a;border-radius:7px;background:#131824;color:inherit}button{background:#6544c7;cursor:pointer}button:disabled{opacity:.4}form{display:grid;gap:10px}label{display:grid;gap:5px}.layout{display:grid;grid-template-columns:3fr 1fr;gap:16px}.screen{aspect-ratio:16/9;background:#080a10;display:grid;place-content:center;text-align:center;border-radius:8px;padding:20px}.controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}#chatlog{height:240px;overflow:auto;overflow-wrap:anywhere}#status{color:#e5b96c}#people{padding-left:20px} [hidden]{display:none!important}@media(max-width:760px){.layout{grid-template-columns:1fr}header,main{padding:12px}}
 </style>
-<header><h1>FLY WATCHER</h1><small>0.1.0-dev.2.1</small></header>
+<header><h1>FLY WATCHER</h1><small>0.1.0-dev.2.2</small></header>
 <main><p id="status" role="status"></p>
 <div id="lobby"><section><h2>Join a room</h2><form id="join"><label>Room<select id="room" required></select></label><label>Username<input name="username" required maxlength="40"></label><label>Room password<input name="password" type="password" required></label><button>Join room</button></form></section>
 <section><h2>Create room</h2><form id="create"><label>Room name<input name="name" required maxlength="80"></label><label>Browser<select name="browser"><option value="firefox">Firefox</option><option value="chromium">Chromium</option></select></label><label>User password<input name="user_password" type="password" minlength="8" required></label><label>Admin password<input name="admin_password" type="password" minlength="8" required></label><label>Server creation password<input name="create_password" type="password" required></label><button>Create room</button></form></section></div>
@@ -11,7 +11,7 @@
 <aside><h3>Participants</h3><ul id="people"></ul><h3>Chat</h3><div id="chatlog" role="log"></div><form id="chat"><input name="message" required maxlength="1000" placeholder="Type a message"><button>Send</button></form></aside></div></div></main>
 <script>
 const $=id=>document.getElementById(id);
-let inputQueue=Promise.resolve();
+let inputQueue=Promise.resolve(), pendingMove=null, moving=false;
 let canInput=false, frameUrl='', frameBusy=false;
 let token=sessionStorage.getItem('fw-session')||'',busy=false;
 const status=m=>$('status').textContent=m;
@@ -19,7 +19,7 @@ async function api(url,body){
  const r=await fetch(url,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Session':token},body:body===undefined?undefined:JSON.stringify(body)});
  if(!r.ok){const e=await r.json().catch(()=>({}));const err=new Error(typeof e.detail==='string'?e.detail:'Request failed');err.code=r.status;throw err}return r.json();
 }
-function lobby(){canInput=false;token='';if(frameUrl)URL.revokeObjectURL(frameUrl);frameUrl='';$('frame').removeAttribute('src');sessionStorage.removeItem('fw-session');$('watch').hidden=true;$('lobby').hidden=false;loadRooms().catch(e=>status(e.message))}
+function lobby(){pendingMove=null;canInput=false;token='';if(frameUrl)URL.revokeObjectURL(frameUrl);frameUrl='';$('frame').removeAttribute('src');sessionStorage.removeItem('fw-session');$('watch').hidden=true;$('lobby').hidden=false;loadRooms().catch(e=>status(e.message))}
 async function loadRooms(){const rooms=await api('/rooms');const old=$('room').value;$('room').replaceChildren(...rooms.map(r=>new Option(r.name+' - '+r.browser,r.id)));if(rooms.some(r=>r.id===old))$('room').value=old}
 async function refresh(){
  if(!token||busy)return;busy=true;const current=token;
@@ -27,10 +27,11 @@ async function refresh(){
  $('title').textContent=s.room.name+' / '+s.room.browser;
  $('people').replaceChildren(...s.users.map(u=>{const li=document.createElement('li');li.textContent=u.username+(u.admin?' (admin)':'');return li}));
  canInput=s.control.owner===s.me.id||(s.control.shared&&!s.control.locked);
+ $('frame').style.cursor=canInput?'crosshair':'default';
  $('navigate').querySelector('button').disabled=!canInput;$('typeText').querySelector('button').disabled=!canInput;
  const old=$('target').value;$('target').replaceChildren(...s.users.map(u=>new Option(u.username,u.id)));if(s.users.some(u=>u.id===old))$('target').value=old;
  document.querySelectorAll('[data-admin]').forEach(e=>e.hidden=!s.me.admin);
- $('controlstate').textContent='Control: '+(s.users.find(u=>u.id===s.control.owner)?.username||'Available')+(s.control.locked?' / Locked':s.control.shared?' / Shared':'');
+ $('controlstate').textContent=(canInput?'YOU HAVE CONTROL — click the browser to type. ':'VIEW ONLY — press Take control. ')+'Control: '+(s.users.find(u=>u.id===s.control.owner)?.username||'Available')+(s.control.locked?' / Locked':s.control.shared?' / Shared':'');
  const log=$('chatlog'),bottom=log.scrollHeight-log.scrollTop-log.clientHeight<25;log.replaceChildren(...s.chat.map(m=>{const p=document.createElement('p');p.textContent=m.username+': '+m.message;return p}));if(bottom)log.scrollTop=log.scrollHeight;
  }catch(e){if(e.code===401){lobby();status('Session expired. Please join again.')}else status('Connection lost - retrying...')}finally{busy=false}
 }
@@ -43,14 +44,17 @@ $('leave').onclick=async()=>{try{await api('/leave',{})}catch(e){}lobby()};
 async function frameLoop(){
  if(token&&!frameBusy){
   frameBusy=true;const current=token;
-  try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);return}const old=frameUrl;$('frame').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='Live browser preview / no audio';}}
+  try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);setTimeout(frameLoop,200);return}const old=frameUrl;$('frame').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='Live browser preview / no audio';}}
   catch(e){$('frameStatus').textContent=e.message+' - retrying';}finally{frameBusy=false;}
  }
  setTimeout(frameLoop,200);
 }
-function sendInput(b){if(!canInput)return Promise.resolve();const current=token;inputQueue=inputQueue.catch(()=>{}).then(async()=>{if(!canInput||current!==token)return;try{await api('/browser/input',b)}catch(e){$('frameStatus').textContent=e.message;}});return inputQueue}
+function sendInput(b){if(!canInput){$('frameStatus').textContent='Take control first';return Promise.resolve();}const current=token;inputQueue=inputQueue.catch(()=>{}).then(async()=>{if(!canInput||current!==token)return;try{await api('/browser/input',b)}catch(e){$('frameStatus').textContent=e.message;}});return inputQueue}
 bind('navigate',b=>sendInput({kind:'navigate',text:b.text}));
 bind('typeText',b=>sendInput({kind:'text',text:b.text}));
+function point(e){const r=e.currentTarget.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}}
+$('frame').addEventListener('pointermove',e=>{if(canInput)pendingMove={kind:'move',...point(e),session:token}});
+setInterval(async()=>{if(moving||!pendingMove||!canInput)return;const p=pendingMove;pendingMove=null;if(p.session!==token)return;moving=true;try{await sendInput({kind:p.kind,x:p.x,y:p.y})}finally{moving=false}},40);
 $('frame').onclick=e=>{const r=e.currentTarget.getBoundingClientRect();e.currentTarget.focus({preventScroll:true});sendInput({kind:'click',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height,button:1})};
 $('frame').oncontextmenu=e=>{e.preventDefault();const r=e.currentTarget.getBoundingClientRect();sendInput({kind:'click',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height,button:3})};
 $('frame').addEventListener('wheel',e=>{if(canInput){e.preventDefault();const r=e.currentTarget.getBoundingClientRect();sendInput({kind:'scroll',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height,delta:e.deltaY})}},{passive:false});
