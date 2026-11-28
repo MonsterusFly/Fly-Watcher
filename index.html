@@ -3,14 +3,15 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10131c;color:#edf0f8;font:15px system-ui,sans-serif}header,main{max-width:1200px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center}h1{margin:0;letter-spacing:.06em}small,p{color:#aab2c7}section,aside{background:#1b2030;border:1px solid #32394c;border-radius:12px;padding:18px;margin-bottom:16px}input,select,button{font:inherit;padding:10px;border:1px solid #46506a;border-radius:7px;background:#131824;color:inherit}button{background:#6544c7;cursor:pointer}button:disabled{opacity:.4}form{display:grid;gap:10px}label{display:grid;gap:5px}.layout{display:grid;grid-template-columns:3fr 1fr;gap:16px}.screen{aspect-ratio:16/9;background:#080a10;display:grid;place-content:center;text-align:center;border-radius:8px;padding:20px}.controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}#chatlog{height:240px;overflow:auto;overflow-wrap:anywhere}#status{color:#e5b96c}#people{padding-left:20px} [hidden]{display:none!important}@media(max-width:760px){.layout{grid-template-columns:1fr}header,main{padding:12px}}
 </style>
-<header><h1>FLY WATCHER</h1><small>0.1.0-dev.2.2</small></header>
+<header><h1>FLY WATCHER</h1><small>0.1.0-dev.3</small></header>
 <main><p id="status" role="status"></p>
 <div id="lobby"><section><h2>Join a room</h2><form id="join"><label>Room<select id="room" required></select></label><label>Username<input name="username" required maxlength="40"></label><label>Room password<input name="password" type="password" required></label><button>Join room</button></form></section>
 <section><h2>Create room</h2><form id="create"><label>Room name<input name="name" required maxlength="80"></label><label>Browser<select name="browser"><option value="firefox">Firefox</option><option value="chromium">Chromium</option></select></label><label>User password<input name="user_password" type="password" minlength="8" required></label><label>Admin password<input name="admin_password" type="password" minlength="8" required></label><label>Server creation password<input name="create_password" type="password" required></label><button>Create room</button></form></section></div>
-<div id="watch" hidden><h2 id="title"></h2><div class="layout"><section><form id="navigate"><label>Browser address<input name="text" type="url" placeholder="https://example.com" required></label><button>Go</button></form><div class="screen" style="padding:0;display:block"><img id="frame" tabindex="0" alt="Waiting for browser" draggable="false" style="width:100%;height:100%;object-fit:fill;display:block"></div><p id="frameStatus">Connecting to browser...</p><form id="typeText"><input name="text" maxlength="500" placeholder="Type text into focused browser field"><button>Send text</button></form><button id="restart" data-admin>Restart browser</button> <button id="fullscreen">Fullscreen</button><p id="controlstate"></p><div id="controls" class="controls"><button data-action="take">Take control</button><button data-action="release">Release</button><button data-admin data-action="lock">Lock</button><button data-admin data-action="unlock">Unlock</button><button data-admin data-action="shared">Shared</button><button data-admin data-action="exclusive">Exclusive</button><button data-admin data-action="revoke">Revoke</button><select id="target" data-admin></select><button data-admin data-action="grant">Grant</button><button id="leave">Leave</button></div></section>
+<div id="watch" hidden><h2 id="title"></h2><div class="layout"><section><form id="navigate"><label>Browser address<input name="text" type="url" placeholder="https://example.com" required></label><button>Go</button></form><div class="screen" style="padding:0;display:block"><div id="frame" tabindex="0" style="width:100%;height:100%;position:relative;overflow:hidden;touch-action:none"><img id="preview" alt="Waiting for browser" draggable="false" style="width:100%;height:100%;object-fit:fill;position:absolute;inset:0;pointer-events:none"><video id="live" autoplay playsinline muted hidden style="width:100%;height:100%;object-fit:fill;position:absolute;inset:0;pointer-events:none"></video></div></div><p id="frameStatus">Connecting to browser...</p><div class="controls"><button id="sound">Enable audio</button><label>Volume<input id="volume" type="range" min="0" max="100" value="80"></label><button id="reconnect">Reconnect stream</button><label><select id="transport"><option value="rtc">WebRTC</option><option value="jpeg">JPEG fallback</option></select></label></div><p id="rtcStats"></p><form id="typeText"><input name="text" maxlength="500" placeholder="Type text into focused browser field"><button>Send text</button></form><button id="restart" data-admin>Restart browser</button> <button id="fullscreen">Fullscreen</button><p id="controlstate"></p><div id="controls" class="controls"><button data-action="take">Take control</button><button data-action="release">Release</button><button data-admin data-action="lock">Lock</button><button data-admin data-action="unlock">Unlock</button><button data-admin data-action="shared">Shared</button><button data-admin data-action="exclusive">Exclusive</button><button data-admin data-action="revoke">Revoke</button><select id="target" data-admin></select><button data-admin data-action="grant">Grant</button><button id="leave">Leave</button></div></section>
 <aside><h3>Participants</h3><ul id="people"></ul><h3>Chat</h3><div id="chatlog" role="log"></div><form id="chat"><input name="message" required maxlength="1000" placeholder="Type a message"><button>Send</button></form></aside></div></div></main>
 <script>
 const $=id=>document.getElementById(id);
+let peer=null, peerToken='', nextAttempt=0, socket=null, socketReady=false, pendingReply=null;
 let inputQueue=Promise.resolve(), pendingMove=null, moving=false;
 let canInput=false, frameUrl='', frameBusy=false;
 let token=sessionStorage.getItem('fw-session')||'',busy=false;
@@ -19,7 +20,7 @@ async function api(url,body){
  const r=await fetch(url,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Session':token},body:body===undefined?undefined:JSON.stringify(body)});
  if(!r.ok){const e=await r.json().catch(()=>({}));const err=new Error(typeof e.detail==='string'?e.detail:'Request failed');err.code=r.status;throw err}return r.json();
 }
-function lobby(){pendingMove=null;canInput=false;token='';if(frameUrl)URL.revokeObjectURL(frameUrl);frameUrl='';$('frame').removeAttribute('src');sessionStorage.removeItem('fw-session');$('watch').hidden=true;$('lobby').hidden=false;loadRooms().catch(e=>status(e.message))}
+function lobby(){closeStream();closeSocket();pendingMove=null;canInput=false;token='';if(frameUrl)URL.revokeObjectURL(frameUrl);frameUrl='';$('preview').removeAttribute('src');sessionStorage.removeItem('fw-session');$('watch').hidden=true;$('lobby').hidden=false;loadRooms().catch(e=>status(e.message))}
 async function loadRooms(){const rooms=await api('/rooms');const old=$('room').value;$('room').replaceChildren(...rooms.map(r=>new Option(r.name+' - '+r.browser,r.id)));if(rooms.some(r=>r.id===old))$('room').value=old}
 async function refresh(){
  if(!token||busy)return;busy=true;const current=token;
@@ -42,24 +43,70 @@ bind('chat',async b=>{await api('/chat',b);await refresh()});
 document.querySelectorAll('[data-action]').forEach(el=>el.onclick=async()=>{try{await api('/control',{action:el.dataset.action,target:$('target').value});await refresh()}catch(e){status(e.message)}});
 $('leave').onclick=async()=>{try{await api('/leave',{})}catch(e){}lobby()};
 async function frameLoop(){
- if(token&&!frameBusy){
+ if(token&&!frameBusy&&($('live').hidden)){
   frameBusy=true;const current=token;
-  try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);setTimeout(frameLoop,200);return}const old=frameUrl;$('frame').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='Live browser preview / no audio';}}
+  try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);setTimeout(frameLoop,200);return}const old=frameUrl;$('preview').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='JPEG fallback / no audio';}}
   catch(e){$('frameStatus').textContent=e.message+' - retrying';}finally{frameBusy=false;}
  }
  setTimeout(frameLoop,200);
 }
-function sendInput(b){if(!canInput){$('frameStatus').textContent='Take control first';return Promise.resolve();}const current=token;inputQueue=inputQueue.catch(()=>{}).then(async()=>{if(!canInput||current!==token)return;try{await api('/browser/input',b)}catch(e){$('frameStatus').textContent=e.message;}});return inputQueue}
+function sendInput(b){if(!canInput){$('frameStatus').textContent='Take control first';return Promise.resolve();}const current=token;inputQueue=inputQueue.catch(()=>{}).then(async()=>{if(!canInput||current!==token)return;try{await deliverInput(b)}catch(e){$('frameStatus').textContent=e.message;}});return inputQueue}
 bind('navigate',b=>sendInput({kind:'navigate',text:b.text}));
 bind('typeText',b=>sendInput({kind:'text',text:b.text}));
 function point(e){const r=e.currentTarget.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}}
 $('frame').addEventListener('pointermove',e=>{if(canInput)pendingMove={kind:'move',...point(e),session:token}});
-setInterval(async()=>{if(moving||!pendingMove||!canInput)return;const p=pendingMove;pendingMove=null;if(p.session!==token)return;moving=true;try{await sendInput({kind:p.kind,x:p.x,y:p.y})}finally{moving=false}},40);
+setInterval(async()=>{if(moving||!pendingMove||!canInput)return;const p=pendingMove;pendingMove=null;if(p.session!==token)return;moving=true;try{await sendInput({kind:p.kind,x:p.x,y:p.y})}finally{moving=false}},17);
 $('frame').onclick=e=>{const r=e.currentTarget.getBoundingClientRect();e.currentTarget.focus({preventScroll:true});sendInput({kind:'click',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height,button:1})};
 $('frame').oncontextmenu=e=>{e.preventDefault();const r=e.currentTarget.getBoundingClientRect();sendInput({kind:'click',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height,button:3})};
 $('frame').addEventListener('wheel',e=>{if(canInput){e.preventDefault();const r=e.currentTarget.getBoundingClientRect();sendInput({kind:'scroll',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height,delta:e.deltaY})}},{passive:false});
 $('frame').onkeydown=e=>{if(!canInput)return;const map={Enter:'Return',ArrowLeft:'Left',ArrowRight:'Right',ArrowUp:'Up',ArrowDown:'Down',PageUp:'Page_Up',PageDown:'Page_Down',' ':'space'};if(e.metaKey||e.altKey)return;e.preventDefault();if(e.ctrlKey)sendInput({kind:'key',key:'ctrl+'+(map[e.key]||e.key)});else if(e.key.length===1)sendInput({kind:'text',text:e.key});else sendInput({kind:'key',key:map[e.key]||e.key})};
 $('restart').onclick=async()=>{try{await api('/browser/restart',{});}catch(e){status(e.message)}};
 $('fullscreen').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else $('frame').requestFullscreen().catch(e=>status(e.message))};
+function closeStream(){
+ const old=peer;peer=null;peerToken='';if(old)old.close();
+ $('live').srcObject=null;$('live').hidden=true;$('preview').hidden=false;
+}
+async function connectStream(){
+ if(!token||$('transport').value!=='rtc'||peer||Date.now()<nextAttempt)return;
+ const current=token,p=new RTCPeerConnection({iceServers:[]});
+ peer=p;peerToken=current;nextAttempt=Date.now()+5000;
+ const media=new MediaStream();$('live').srcObject=media;
+ p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
+ p.ontrack=e=>{if(peer===p)media.addTrack(e.track)};
+ const timer=setTimeout(()=>{if(peer===p&&p.connectionState!=='connected'){closeStream();$('rtcStats').textContent='WebRTC timed out; retrying with JPEG fallback'}},20000);
+ p.onconnectionstatechange=()=>{if(peer!==p)return;if(p.connectionState==='connected'){clearTimeout(timer);$('live').hidden=false;$('preview').hidden=true;$('live').play().catch(()=>{});$('frameStatus').textContent='WebRTC connected';}else if(['failed','closed','disconnected'].includes(p.connectionState)){clearTimeout(timer);closeStream();}};
+ try{
+  await p.setLocalDescription(await p.createOffer());
+  if(p.iceGatheringState!=='complete')await new Promise(resolve=>{const check=()=>{if(p.iceGatheringState==='complete'){p.removeEventListener('icegatheringstatechange',check);resolve()}};p.addEventListener('icegatheringstatechange',check);setTimeout(resolve,4000)});
+  if(peer!==p||token!==current)return;
+  const answer=await api('/browser/offer',{sdp:p.localDescription.sdp,type:p.localDescription.type});
+  if(peer===p&&token===current)await p.setRemoteDescription(answer);
+ }catch(e){clearTimeout(timer);if(peer===p){closeStream();$('rtcStats').textContent=e.message+' — JPEG fallback';}}
+}
+function closeSocket(){
+ socketReady=false;const old=socket;socket=null;if(old)old.close();
+ if(pendingReply){pendingReply.reject(Error('Input connection lost'));pendingReply=null;}
+}
+function connectSocket(){
+ if(!token||socket)return;
+ const current=token,s=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/browser/input-ws');
+ socket=s;s.onopen=()=>{if(socket===s)s.send(current)};
+ s.onmessage=e=>{if(socket!==s)return;const m=JSON.parse(e.data);if(m.ready){socketReady=true;return}const r=pendingReply;pendingReply=null;if(r){m.error?r.reject(Error(m.error)):r.resolve()}};
+ s.onclose=()=>{if(socket===s)closeSocket()};s.onerror=()=>{if(socket===s)closeSocket()};
+}
+async function deliverInput(b){
+ if(!socketReady||!socket||socket.readyState!==1)return api('/browser/input',b);
+ return new Promise((resolve,reject)=>{
+ const r={resolve:()=>{clearTimeout(timer);resolve()},reject:e=>{clearTimeout(timer);reject(e)}};
+ const timer=setTimeout(()=>{if(pendingReply===r){pendingReply=null;closeSocket();reject(Error('Input timed out'))}},5000);
+ pendingReply=r;try{socket.send(JSON.stringify(b))}catch(e){pendingReply=null;r.reject(e)}
+ });
+}
+$('sound').onclick=()=>{const v=$('live');v.muted=!v.muted;v.play().catch(()=>{});$('sound').textContent=v.muted?'Enable audio':'Mute audio'};
+$('volume').oninput=e=>$('live').volume=Number(e.target.value)/100;$('live').volume=.8;
+$('transport').onchange=()=>{closeStream();nextAttempt=0};
+$('reconnect').onclick=()=>{closeStream();nextAttempt=0;connectStream()};
+setInterval(()=>{if(token){connectSocket();connectStream()}},1000);
+setInterval(async()=>{if(!peer||peer.connectionState!=='connected')return;try{const stats=await peer.getStats();let out=[];stats.forEach(s=>{if(s.type==='inbound-rtp'&&s.kind==='video')out.push((s.framesPerSecond||0)+' FPS / '+(s.frameWidth||0)+'x'+(s.frameHeight||0)+' / '+(s.packetsLost||0)+' packets lost');if(s.type==='candidate-pair'&&s.state==='succeeded'&&s.nominated&&s.currentRoundTripTime!==undefined)out.push(Math.round(s.currentRoundTripTime*1000)+' ms RTT')});$('rtcStats').textContent=out.join(' | ')}catch(e){}},2000);
 frameLoop();setInterval(refresh,1500);if(token)refresh();else loadRooms().catch(e=>status(e.message));
 </script></html>
