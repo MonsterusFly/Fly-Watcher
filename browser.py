@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 from Xlib import X, display
 from Xlib.ext import xtest
+from streaming import Stream
 
 log = logging.getLogger("uvicorn.error")
 WIDTH, HEIGHT = 1280, 720
@@ -23,6 +24,10 @@ class Runtime:
         self.last_used = time.monotonic()
         self.frame = b""
         self.frame_at = 0
+        self.sink = "fw_"+rid
+        self.sink_module = None
+        self.env["PULSE_SINK"] = self.sink
+        self.stream = Stream(self)
 
     async def spawn(self, *args):
         return await asyncio.create_subprocess_exec(*args, env=self.env,
@@ -53,11 +58,16 @@ class Runtime:
             await p.wait()
 
     async def stop(self):
+        await self.stream.close()
         await self.stop_process(self.browser)
         await self.stop_process(self.wm)
         await self.stop_process(self.x)
         self.browser = self.x = self.wm = None
         self.frame = b""
+        if self.sink_module is not None:
+            try: await self.command("pactl", "unload-module", self.sink_module)
+            except RuntimeError: pass
+            self.sink_module = None
 
     def clear_chromium_locks(self, profile):
         # Only called before launching, under the room runtime lock.
@@ -95,6 +105,8 @@ class Runtime:
             await self.command("xset", "s", "off")
             self.wm = await self.spawn("openbox")
             await asyncio.sleep(.2)
+        if self.sink_module is None:
+            self.sink_module = (await self.command("pactl", "load-module", "module-null-sink", "sink_name="+self.sink, "rate=48000", "channels=2")).decode().strip()
         if self.browser is None or self.browser.returncode is not None:
             profile = str(self.directory / "profile")
             Path(profile).mkdir(exist_ok=True)
