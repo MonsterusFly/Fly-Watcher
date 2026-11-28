@@ -4,7 +4,7 @@ import logging
 import time
 import aioice.ice
 logging.getLogger('aioice').setLevel(logging.DEBUG)
-from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration
+from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 
 log = logging.getLogger("uvicorn.error")
@@ -55,7 +55,7 @@ class Stream:
             raise RuntimeError("Room viewer limit reached")
         log.info("ICE discovered addresses: %s", aioice.ice.get_host_addresses(use_ipv4=True,use_ipv6=False))
         await self.start()
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
         self.peers.add(pc)
         @pc.on('connectionstatechange')
         async def report():
@@ -71,9 +71,15 @@ class Stream:
                     since=time.monotonic()
                     self.runtime.last_used=since
         try:
+            # Establish the sending tracks and shared ICE transport before applying
+            # the browser's bundled offer. Gather explicitly on that transport.
+            pc.addTransceiver(self.relay.subscribe(self.video.video, buffered=False), direction="sendonly")
+            pc.addTransceiver(self.relay.subscribe(self.audio.audio, buffered=True), direction="sendonly")
+            gatherers = {t.sender.transport.transport.iceGatherer for t in pc.getTransceivers()}
+            await asyncio.gather(*(g.gather() for g in gatherers))
+            log.info("ICE pre-gather candidate counts: %s", [len(g.getLocalCandidates()) for g in gatherers])
             await pc.setRemoteDescription(RTCSessionDescription(sdp=body.sdp,type=body.type))
-            pc.addTrack(self.relay.subscribe(self.video.video, buffered=False))
-            pc.addTrack(self.relay.subscribe(self.audio.audio, buffered=True))
+            log.info("ICE remote offer media: %s", [line for line in body.sdp.splitlines() if line.startswith(("m=", "a=group:", "a=mid:"))])
             await pc.setLocalDescription(await pc.createAnswer())
             if not any(line.startswith("a=candidate:") for line in pc.localDescription.sdp.splitlines()):
                 log.error("ICE gathering produced no candidates; gathering state=%s", pc.iceGatheringState)
