@@ -13,13 +13,14 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.6", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS room_settings(room TEXT PRIMARY KEY, visibility TEXT NOT NULL DEFAULT 'listed', capacity INTEGER NOT NULL DEFAULT 8, archived INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS encoder_preferences(room TEXT PRIMARY KEY, encoder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quality(room TEXT PRIMARY KEY, height INTEGER NOT NULL, fps INTEGER NOT NULL, bitrate INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room TEXT, username TEXT, message TEXT, created REAL);
@@ -85,7 +86,7 @@ def room(rid):
     return row
 def authenticate(token):
     s = sessions.get(token or "")
-    if not s or s["expires"] < time.time():
+    if not s or s["expires"] < time.time() or settings(s["room"])["archived"]:
         raise HTTPException(401,"Session expired")
     return s
 def rate(request):
@@ -99,12 +100,22 @@ def rate(request):
     if now-start>=60: start,count=now,0
     if count>=12: raise HTTPException(429,"Try again in a minute")
     attempts[key]=(start,count+1)
+def settings(rid):
+    row=db.execute("SELECT visibility,capacity,archived FROM room_settings WHERE room=?",(rid,)).fetchone()
+    return dict(row) if row else {"visibility":"listed","capacity":8,"archived":0}
+
+def occupants(rid):
+    now=time.time()
+    return [s for s in sessions.values() if s["room"]==rid and s["expires"]>now and s["seen"]>now-30]
+
 class Create(BaseModel):
     name: str = Field(min_length=1,max_length=80)
     browser: str
     user_password: str = Field(min_length=8,max_length=128)
     admin_password: str = Field(min_length=8,max_length=128)
     create_password: str = Field(max_length=128)
+    visibility: Literal["listed","unlisted"] = "listed"
+    capacity: int = Field(default=8,ge=1,le=8)
 class Join(BaseModel):
     username: str = Field(min_length=1,max_length=40)
     password: str = Field(max_length=128)
@@ -120,7 +131,7 @@ async def index(): return FileResponse(Path(__file__).with_name("index.html"))
 async def health(): return {"status":"ok","streaming":True}
 @app.get("/rooms")
 async def rooms():
-    return [dict(r) for r in db.execute("SELECT id,name,browser FROM rooms")]
+    return [{**dict(r),"occupancy":len(occupants(r["id"])),"capacity":settings(r["id"])["capacity"]} for r in db.execute("SELECT id,name,browser FROM rooms") if settings(r["id"])["visibility"]=="listed" and not settings(r["id"])["archived"]]
 @app.post("/rooms")
 async def create(body:Create,request:Request):
     rate(request)
@@ -131,6 +142,7 @@ async def create(body:Create,request:Request):
         raise HTTPException(400,"Choose a browser and distinct passwords")
     rid=secrets.token_hex(8)
     db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",(rid,body.name,body.browser,digest(body.user_password),digest(body.admin_password)))
+    db.execute("INSERT INTO room_settings VALUES(?,?,?,0)",(rid,body.visibility,body.capacity))
     db.commit()
     return {"id":rid}
 @app.post("/rooms/{rid}/join")
@@ -140,6 +152,8 @@ async def join(rid:str,body:Join,request:Request):
     admin=matches(body.password,r["admin_hash"])
     user=matches(body.password,r["user_hash"])
     if not (admin or user): raise HTTPException(403,"Invalid password")
+    if settings(rid)["archived"]: raise HTTPException(404,"Room unavailable")
+    if not admin and len(occupants(rid))>=settings(rid)["capacity"]: raise HTTPException(409,"Room full")
     if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
     token=secrets.token_urlsafe(32)
     sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":body.username,"admin":admin,"expires":time.time()+86400,"seen":time.time()}
@@ -167,7 +181,7 @@ async def get_state(x_session:str|None=Header(None)):
     if c["owner"] not in {u["id"] for u in users}: c["owner"]=None
     messages=[dict(r) for r in db.execute("SELECT username,message,created FROM chat WHERE room=? ORDER BY id DESC LIMIT 100",(rid,))]
     r=room(rid)
-    return {"room":{"name":r["name"],"browser":r["browser"]},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":True,"quality":quality(rid),"hardware":list(detect())}
+    return {"room":{"id":rid,"name":r["name"],"browser":r["browser"],**settings(rid)},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":True,"quality":quality(rid),"hardware":list(detect())}
 @app.post("/chat")
 async def chat(body:Chat,x_session:str|None=Header(None)):
     s=authenticate(x_session)
@@ -368,3 +382,91 @@ async def monitor_download(x_session:str|None=Header(None)):
     s=monitor_admin(x_session)
     report=await diagnostics.snapshot(manager,s["room"],sessions)
     return Response(diagnostics.archive(report),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=fly-watcher-diagnostics.zip"})
+
+class RoomEdit(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    visibility: Literal["listed","unlisted"]
+    capacity: int = Field(ge=1,le=8)
+class PasswordChange(BaseModel):
+    current_admin_password: str = Field(max_length=128)
+    user_password: str = Field(min_length=8,max_length=128)
+    admin_password: str = Field(min_length=8,max_length=128)
+class Kick(BaseModel):
+    target: str = Field(max_length=32)
+class ArchiveRoom(BaseModel):
+    current_admin_password: str = Field(max_length=128)
+    confirm_name: str = Field(max_length=80)
+
+@app.post("/room/manage")
+async def manage_room(body:RoomEdit,x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    rid=s["room"]
+    db.execute("UPDATE rooms SET name=? WHERE id=?",(body.name,rid))
+    db.execute("INSERT OR REPLACE INTO room_settings VALUES(?,?,?,0)",(rid,body.visibility,body.capacity))
+    db.commit()
+    return {"ok":True}
+
+async def disconnect_members(rid, predicate):
+    ids=set()
+    for token,s in list(sessions.items()):
+        if s["room"]==rid and predicate(token,s):
+            ids.add(s["id"])
+            sessions.pop(token,None)
+    if state(rid)["owner"] in ids: state(rid)["owner"]=None
+    runtime=manager.rooms.get(rid)
+    if runtime:
+        async with runtime.lock:
+            for pc,identity in list(runtime.stream.identities.items()):
+                if identity in ids: await runtime.stream.close_peer(pc)
+
+@app.post("/room/kick")
+async def kick_member(body:Kick,x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    target=next((v for v in sessions.values() if v["room"]==s["room"] and v["id"]==body.target),None)
+    if not target or target["admin"]: raise HTTPException(400,"Only regular viewers can be removed")
+    await disconnect_members(s["room"],lambda t,v:v["id"]==body.target)
+    return {"ok":True}
+
+@app.post("/room/passwords")
+async def change_passwords(body:PasswordChange,request:Request,x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    rate(request)
+    rid=s["room"]
+    if not matches(body.current_admin_password,room(rid)["admin_hash"]): raise HTTPException(403,"Invalid administrator password")
+    if body.user_password==body.admin_password: raise HTTPException(400,"Use distinct passwords")
+    db.execute("UPDATE rooms SET user_hash=?,admin_hash=? WHERE id=?",(digest(body.user_password),digest(body.admin_password),rid))
+    db.commit()
+    await disconnect_members(rid,lambda t,v:t!=x_session)
+    return {"ok":True}
+
+@app.post("/room/archive")
+async def archive_room(body:ArchiveRoom,request:Request,x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    rate(request)
+    rid=s["room"]
+    r=room(rid)
+    if body.confirm_name!=r["name"] or not matches(body.current_admin_password,r["admin_hash"]):
+        raise HTTPException(403,"Confirmation failed")
+    q=settings(rid)
+    db.execute("INSERT OR REPLACE INTO room_settings VALUES(?,?,?,1)",(rid,q["visibility"],q["capacity"]))
+    db.commit()
+    await disconnect_members(rid,lambda t,v:True)
+    runtime=manager.rooms.get(rid)
+    if runtime:
+        async with runtime.lock:
+            await runtime.stop()
+            manager.rooms.pop(rid,None)
+    return {"ok":True}
+
+class RestoreRoom(BaseModel):
+    room_id: str = Field(pattern=r"^[a-f0-9]{16}$")
+    admin_password: str = Field(max_length=128)
+
+@app.post("/room/restore")
+async def restore_room(body:RestoreRoom,request:Request):
+    rate(request)
+    r=room(body.room_id)
+    if not matches(body.admin_password,r["admin_hash"]): raise HTTPException(403,"Invalid administrator password")
+    db.execute("UPDATE room_settings SET archived=0 WHERE room=?",(body.room_id,))
+    db.commit()
+    return {"ok":True}
