@@ -2,9 +2,10 @@
 import asyncio
 import logging
 import time
+import os, hmac, hashlib, base64
 import aioice.ice
 logging.getLogger('aioice').setLevel(logging.DEBUG)
-from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy
+from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy, RTCIceServer
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 from aiortc import MediaStreamTrack
 import aiortc.rtcrtpsender as sender_module
@@ -92,6 +93,18 @@ class ViewerTrack(MediaStreamTrack):
         self.source.stop()
 
 
+def ice_servers(identity, browser=False):
+    public=os.getenv("TURN_PUBLIC_HOST","").strip()
+    secret=os.getenv("TURN_SECRET","").strip()
+    if not public or not secret:
+        return []
+    username=f"{int(time.time())+86400}:{identity}"
+    credential=base64.b64encode(hmac.new(secret.encode(),username.encode(),hashlib.sha1).digest()).decode()
+    # Server uses local TURN listener; remote browser uses public endpoint.
+    host=public if browser else os.getenv("TURN_LOCAL_HOST","192.168.3.21")
+    urls=[f"turn:{host}:3478?transport=udp",f"turn:{host}:3478?transport=tcp"]
+    return [{"urls":[f"stun:{host}:3478"]},{"urls":urls,"username":username,"credential":credential}]
+
 class Stream:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -139,7 +152,7 @@ class Stream:
             await self.close_peer(pc)
         self.stop_sources()
 
-    async def offer(self, body, alive):
+    async def offer(self, body, alive, identity):
         if len(self.peers)>=8:
             raise RuntimeError("Room viewer limit reached")
         log.info("ICE discovered addresses: %s", aioice.ice.get_host_addresses(use_ipv4=True,use_ipv6=False))
@@ -148,7 +161,7 @@ class Stream:
         if not remote:
             raise RuntimeError("Viewer offer has no ICE candidates")
         await self.start()
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in ice_servers(identity)], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
         self.peers.add(pc)
         @pc.on('connectionstatechange')
         async def report():
@@ -157,7 +170,7 @@ class Stream:
             since = time.monotonic()
             while pc in self.peers:
                 await asyncio.sleep(2)
-                if not alive() or pc.connectionState in ("failed","closed") or (pc.connectionState!="connected" and time.monotonic()-since>25):
+                if not alive() or pc.connectionState in ("failed","closed") or (pc.connectionState!="connected" and time.monotonic()-since>60):
                     async with self.runtime.lock:
                         await self.close_peer(pc)
                     break
