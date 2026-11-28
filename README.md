@@ -1,17 +1,18 @@
 # Fly Watcher
 
-Self-hosted shared browsing and watch parties. **0.1.0-dev.1 is a room-services preview, not a streaming release.**
+**0.1.0-dev.2: experimental shared-browser preview.** The tested dev.1 baseline is preserved on main and baseline/dev.1.
 
-## Local development test
-Clone this private repository using an authorized GitHub account. In its directory run:
-
+From an existing clone:
 ```sh
-cp .env.example .env
-# Set CREATE_PASSWORD to a strong unique value in .env
+git fetch origin
+git switch --track origin/dev.2
 docker compose up -d --build
-docker compose logs --tail 50
+docker compose logs --tail 100
 ```
+Keep your existing .env and Docker volume. Do not use docker compose down -v. Open the server on port 8790, join a room, take control and navigate using the address field.
 
-Open http://localhost:8790 (or your trusted LAN server IP on port 8790). Create a room using the creation password and two distinct room passwords. Join from two separate browser sessions to test chat and control arbitration. The browser choice is metadata only; remote browser processes, video, audio and input are not implemented. Use only on a trusted test network; HTTP does not protect credentials in transit. Do not expose publicly.
+New installs: copy .env.example to .env and configure CREATE_PASSWORD before building.
 
-Room and chat data persist in a Docker volume. Session tokens and control state are in memory and reset on server restart. The client polls every 1.5 seconds and retries after network interruption. See ROADMAP.md for the intended release criteria.
+This branch uses Xvfb, Firefox ESR or Chromium, FFmpeg JPEG frame capture and xdotool. It supports preliminary clicks, scrolling, ASCII text and keys; it does not yet stream audio or WebRTC. Maximum four active room displays; idle sessions are stopped after ten minutes of no frame requests, with profiles retained. Browser processes share one container and OS user; they are not a security isolation boundary. Chromium sandbox is disabled in this experiment. Use only on a trusted LAN with trusted sites and no sensitive accounts; no public exposure. HTTP credentials are not encrypted. No build or runtime verification has been completed yet.
+
+Rollback: git switch main; docker compose up -d --build. Existing room database is unchanged.
