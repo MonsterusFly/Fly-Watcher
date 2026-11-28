@@ -3,3 +3,4 @@ uvicorn==0.34.2
 python-xlib==0.33
 aiortc==1.13.0
 websockets==15.0.1
+av==14.4.0
