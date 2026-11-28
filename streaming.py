@@ -6,32 +6,6 @@ import aioice.ice
 logging.getLogger('aioice').setLevel(logging.DEBUG)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy
 from aiortc.contrib.media import MediaPlayer, MediaRelay
-from aiortc import MediaStreamTrack
-import av
-
-class ViewerTrack(MediaStreamTrack):
-    # Relay frames are shared objects; each encoder needs its own writable frame.
-    def __init__(self, source):
-        super().__init__()
-        self.source = source
-        self.kind = source.kind
-
-    async def recv(self):
-        frame = await self.source.recv()
-        if self.kind == 'video':
-            copy = av.VideoFrame.from_ndarray(frame.to_ndarray(format='yuv420p'), format='yuv420p')
-        else:
-            copy = av.AudioFrame.from_ndarray(frame.to_ndarray(), format=frame.format.name, layout=frame.layout.name)
-            copy.sample_rate = frame.sample_rate
-        copy.pts = frame.pts
-        copy.time_base = frame.time_base
-        return copy
-
-    def stop(self):
-        super().stop()
-        self.source.stop()
-
-
 log = logging.getLogger("uvicorn.error")
 
 class Stream:
@@ -109,8 +83,8 @@ class Stream:
         try:
             # Establish the sending tracks and shared ICE transport before applying
             # the browser's bundled offer. Gather explicitly on that transport.
-            video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False))
-            audio = ViewerTrack(self.relay.subscribe(self.audio.audio, buffered=True))
+            video = self.relay.subscribe(self.video.video, buffered=False)
+            audio = self.relay.subscribe(self.audio.audio, buffered=True)
             self.tracks[pc] = [video, audio]
             pc.addTransceiver(video, direction="sendonly")
             pc.addTransceiver(audio, direction="sendonly")
