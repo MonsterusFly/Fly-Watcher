@@ -1,10 +1,12 @@
 import os, secrets, sqlite3, hashlib, hmac, time, re
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Header, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from browser import Manager
+import asyncio
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.2", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -14,6 +16,21 @@ CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, u
 CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room TEXT, username TEXT, message TEXT, created REAL);
 """)
 sessions, controls, attempts = {}, {}, {}
+manager = Manager(data)
+@app.on_event("startup")
+async def startup():
+    async def reaper():
+        while True:
+            await asyncio.sleep(30)
+            await manager.cleanup()
+    app.state.reaper=asyncio.create_task(reaper())
+@app.on_event("shutdown")
+async def shutdown():
+    app.state.reaper.cancel()
+    await asyncio.gather(app.state.reaper,return_exceptions=True)
+    for r in list(manager.rooms.values()):
+        async with r.lock: await r.stop()
+
 def digest(password, salt=None):
     salt = salt or secrets.token_hex(16)
     return salt + ":" + hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384,r=8,p=1).hex()
@@ -116,7 +133,7 @@ async def control(body:Control,x_session:str|None=Header(None)):
         elif action=="unlock": c["locked"]=False
         elif action=="shared": c.update(shared=True,locked=False)
         elif action=="exclusive": c["shared"]=False
-        elif action=="revoke": c["owner"]=None
+        elif action=="revoke": c.update(owner=None,shared=False)
         elif action=="grant":
             if not any(v["id"]==body.target and v["room"]==s["room"] and v["seen"]>time.time()-15 for v in sessions.values()):
                 raise HTTPException(400,"Participant unavailable")
@@ -129,4 +146,51 @@ async def leave(x_session:str|None=Header(None)):
     c=state(s["room"])
     if c["owner"]==s["id"]: c["owner"]=None
     sessions.pop(x_session,None)
+    return {"ok":True}
+
+class BrowserInput(BaseModel):
+    kind: str
+    x: float = Field(default=0,ge=-1,le=1,allow_inf_nan=False)
+    y: float = Field(default=0,ge=-1,le=1,allow_inf_nan=False)
+    button: int = Field(default=1,ge=1,le=3)
+    key: str = Field(default="",max_length=40)
+    text: str = Field(default="",max_length=500)
+def allowed(s):
+    c=state(s["room"])
+    return c["owner"]==s["id"] or (c["shared"] and not c["locked"])
+def runtime_for(s):
+    r=room(s["room"])
+    try: return manager.get(r["id"],r["browser"])
+    except RuntimeError as e: raise HTTPException(503,str(e))
+@app.get("/browser/frame")
+async def frame(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    s["seen"]=time.time()
+    runtime=runtime_for(s)
+    try: jpeg=await runtime.capture()
+    except RuntimeError as e: raise HTTPException(503,str(e))
+    return Response(jpeg,media_type="image/jpeg",headers={"Cache-Control":"no-store"})
+@app.post("/browser/input")
+async def browser_input(body:BrowserInput,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if not allowed(s): raise HTTPException(403,"Browser control denied")
+    runtime=runtime_for(s)
+    try:
+        async with runtime.lock:
+            await runtime.ensure()
+            if not allowed(s): raise HTTPException(403,"Browser control denied")
+            await runtime.input(body)
+    except ValueError as e: raise HTTPException(400,str(e))
+    except RuntimeError as e: raise HTTPException(503,str(e))
+    return {"ok":True}
+@app.post("/browser/restart")
+async def browser_restart(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if not s["admin"]: raise HTTPException(403,"Admin required")
+    runtime=runtime_for(s)
+    try:
+        async with runtime.lock:
+            await runtime.stop()
+            await runtime.ensure()
+    except RuntimeError as e: raise HTTPException(503,str(e))
     return {"ok":True}
