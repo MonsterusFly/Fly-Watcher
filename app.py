@@ -5,6 +5,7 @@ from fastapi.responses import FileResponse, Response
 from browser import Manager
 from streaming import ice_servers
 from hardware import detect
+import diagnostics
 import asyncio
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.5", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.6", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -64,10 +65,12 @@ async def startup():
             for key,(start,count) in list(attempts.items()):
                 if start<now-60: attempts.pop(key,None)
     app.state.reaper=asyncio.create_task(reaper())
+    app.state.monitor=asyncio.create_task(diagnostics.sample(manager))
 @app.on_event("shutdown")
 async def shutdown():
     app.state.reaper.cancel()
-    await asyncio.gather(app.state.reaper,return_exceptions=True)
+    app.state.monitor.cancel()
+    await asyncio.gather(app.state.reaper,app.state.monitor,return_exceptions=True)
     for r in list(manager.rooms.values()):
         async with r.lock: await r.stop()
 
@@ -330,3 +333,38 @@ async def input_ws(ws:WebSocket):
         try:
             if ws.application_state==WebSocketState.CONNECTED: await ws.close()
         except (RuntimeError,WebSocketDisconnect,ConnectionClosed,OSError): pass
+
+class ViewerMetrics(BaseModel):
+    fps: float | None = Field(default=None,ge=0,le=240,allow_inf_nan=False)
+    width: int | None = Field(default=None,ge=0,le=8192)
+    height: int | None = Field(default=None,ge=0,le=8192)
+    bitrate_mbps: float | None = Field(default=None,ge=0,le=1000,allow_inf_nan=False)
+    loss_percent: float | None = Field(default=None,ge=0,le=100,allow_inf_nan=False)
+    rtt_ms: float | None = Field(default=None,ge=0,le=60000,allow_inf_nan=False)
+    local_path: Literal["host","srflx","prflx","relay"] | None = None
+    remote_path: Literal["host","srflx","prflx","relay"] | None = None
+
+@app.post("/monitor/viewer")
+async def viewer_metrics(body:ViewerMetrics,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    now=time.monotonic()
+    if now-s.get("metrics_at",0)>=3:
+        s["metrics"]=body.model_dump()
+        s["metrics_at"]=now
+    return {"ok":True}
+
+def monitor_admin(token):
+    s=authenticate(token)
+    if not s["admin"]: raise HTTPException(403,"Admin required")
+    return s
+
+@app.get("/monitor")
+async def monitor(x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    return await diagnostics.snapshot(manager,s["room"],sessions)
+
+@app.get("/monitor/download")
+async def monitor_download(x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    report=await diagnostics.snapshot(manager,s["room"],sessions)
+    return Response(diagnostics.archive(report),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=fly-watcher-diagnostics.zip"})
