@@ -5,7 +5,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --no-binary=av -r requirements.txt && python -c "import av; assert {'x11grab','pulse'} <= av.formats_available, 'Missing capture devices'; import aiortc" && useradd --uid 10001 --create-home watcher && mkdir /data && chown watcher:watcher /data
 RUN mkdir -p /tmp/.X11-unix /tmp/fw-runtime && chmod 1777 /tmp/.X11-unix && chown watcher:watcher /tmp/fw-runtime && chmod 700 /tmp/fw-runtime
 COPY app.py browser.py streaming.py index.html start.sh ./
+RUN python -c "from streaming import copy_frame; import av; v=av.VideoFrame(1280,720,'bgr0'); a=av.AudioFrame(format='s16',layout='stereo',samples=960); a.sample_rate=48000; assert copy_frame(v).width==1280; assert copy_frame(a).samples==960"
 USER watcher
-ENV DATA_DIR=/data XDG_RUNTIME_DIR=/tmp/fw-runtime PULSE_SERVER=unix:/tmp/fw-runtime/pulse/native
+ENV PYTHONFAULTHANDLER=1 DATA_DIR=/data XDG_RUNTIME_DIR=/tmp/fw-runtime PULSE_SERVER=unix:/tmp/fw-runtime/pulse/native
 EXPOSE 8790
 CMD ["dbus-run-session","--","sh","/app/start.sh"]
