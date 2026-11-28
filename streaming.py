@@ -10,12 +10,21 @@ from aiortc.contrib.media import MediaPlayer, MediaRelay
 from aiortc import MediaStreamTrack
 import aiortc.rtcrtpsender as sender_module
 from contextvars import ContextVar
+from hardware import HardwareH264, detect
+encoder_mode = ContextVar('encoder_mode', default='cpu')
+encoder_fps = ContextVar('encoder_fps', default=30)
 
 # aiortc 1.13.0 uses this factory within each sender task.
 room_bitrate = ContextVar("room_bitrate", default=3000000)
 _original_get_encoder = sender_module.get_encoder
 
 def get_room_encoder(codec):
+    mode = encoder_mode.get()
+    if codec.mimeType.lower() == 'video/h264' and mode != 'cpu':
+        available = detect()
+        chosen = next(iter(available),None) if mode == 'auto' else mode if mode in available else None
+        if chosen:
+            return HardwareH264(chosen, room_bitrate.get(), encoder_fps.get())
     encoder = _original_get_encoder(codec)
     if codec.mimeType.lower().startswith("video/") and hasattr(encoder, "target_bitrate"):
         ceiling = room_bitrate.get()
@@ -189,6 +198,9 @@ class Stream:
             if owner == identity:
                 await self.close_peer(old)
         settings = viewer_quality(self.runtime.quality, body.profile)
+        mode = self.runtime.quality.get("encoder","auto")
+        available = detect() if mode != "cpu" else ()
+        hardware = bool(available) and (mode=="auto" or mode in available)
         if len(self.peers)>=8:
             raise RuntimeError("Room viewer limit reached")
         log.info("ICE discovered addresses: %s", aioice.ice.get_host_addresses(use_ipv4=True,use_ipv6=False))
@@ -220,23 +232,35 @@ class Stream:
             video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False), settings)
             audio = ViewerTrack(self.relay.subscribe(self.audio.audio, buffered=True))
             self.tracks[pc] = [video, audio]
-            pc.addTransceiver(video, direction="sendonly")
+            vt = pc.addTransceiver(video, direction="sendonly")
+            if hardware:
+                from aiortc import RTCRtpSender
+                codecs = RTCRtpSender.getCapabilities("video").codecs
+                vt.setCodecPreferences(sorted(codecs,key=lambda c: c.mimeType.lower()!="video/h264"))
             pc.addTransceiver(audio, direction="sendonly")
             log.info("Room %s peer added; viewers=%s", self.runtime.rid, len(self.peers))
             gatherers = {t.sender.transport.transport.iceGatherer for t in pc.getTransceivers()}
             await asyncio.gather(*(g.gather() for g in gatherers))
             log.info("ICE pre-gather candidate counts: %s", [len(g.getLocalCandidates()) for g in gatherers])
             bitrate_token = room_bitrate.set(settings["bitrate"] * 1000)
+            mode_token = encoder_mode.set(mode)
+            fps_token = encoder_fps.set(settings["fps"])
             try:
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=body.sdp,type=body.type))
             finally:
                 room_bitrate.reset(bitrate_token)
+                encoder_mode.reset(mode_token)
+                encoder_fps.reset(fps_token)
             log.info("ICE remote offer media: %s", [line for line in body.sdp.splitlines() if line.startswith(("m=", "a=group:", "a=mid:"))])
             bitrate_token = room_bitrate.set(settings["bitrate"] * 1000)
+            mode_token = encoder_mode.set(mode)
+            fps_token = encoder_fps.set(settings["fps"])
             try:
                 await pc.setLocalDescription(await pc.createAnswer())
             finally:
                 room_bitrate.reset(bitrate_token)
+                encoder_mode.reset(mode_token)
+                encoder_fps.reset(fps_token)
             if not any(line.startswith("a=candidate:") for line in pc.localDescription.sdp.splitlines()):
                 log.error("ICE gathering produced no candidates; gathering state=%s", pc.iceGatheringState)
                 raise RuntimeError("No local ICE candidates; inspect UDP bind diagnostics")
