@@ -1,0 +1,8 @@
+services:
+  fly-watcher:
+    environment:
+      FW_GPU: "1"
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${FW_RENDER_GID:?Set render device group ID}"
