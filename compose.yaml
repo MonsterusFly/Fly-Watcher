@@ -1,9 +1,8 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.2.2
-    ports:
-      - "8790:8790"
+    image: fly-watcher:0.1.0-dev.3
+    network_mode: host
     environment:
       CREATE_PASSWORD: ${CREATE_PASSWORD:?Set CREATE_PASSWORD in .env}
     volumes:
