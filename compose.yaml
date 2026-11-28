@@ -4,6 +4,7 @@ services:
     image: fly-watcher:0.1.0-dev.3
     network_mode: host
     environment:
+      FLY_ICE_IP: ${FLY_ICE_IP:-192.168.3.21}
       CREATE_PASSWORD: ${CREATE_PASSWORD:?Set CREATE_PASSWORD in .env}
     volumes:
       - watcher-data:/data
