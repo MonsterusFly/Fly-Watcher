@@ -1,0 +1,142 @@
+"""Experimental X11 browser runtime. Not a security boundary between rooms."""
+import asyncio
+import os
+import re
+import signal
+import time
+import logging
+from pathlib import Path
+
+log = logging.getLogger("uvicorn.error")
+WIDTH, HEIGHT = 1280, 720
+MAX_ROOMS = 4
+
+class Runtime:
+    def __init__(self, rid, kind, directory, number):
+        self.rid, self.kind, self.directory = rid, kind, directory
+        self.display = f":{number}"
+        self.env = dict(os.environ, DISPLAY=self.display, HOME=str(directory))
+        self.x = self.browser = None
+        self.lock = asyncio.Lock()
+        self.last_used = time.monotonic()
+        self.frame = b""
+        self.frame_at = 0
+
+    async def spawn(self, *args):
+        return await asyncio.create_subprocess_exec(*args, env=self.env,
+            stdout=asyncio.subprocess.DEVNULL, stderr=None, start_new_session=True)
+
+    async def command(self, *args, timeout=5):
+        p = await asyncio.create_subprocess_exec(*args, env=self.env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(p.communicate(), timeout)
+        except asyncio.TimeoutError:
+            p.kill()
+            await p.wait()
+            raise RuntimeError("Display command timed out")
+        if p.returncode:
+            raise RuntimeError("Display command failed")
+        return out
+
+    async def stop_process(self, p):
+        if p is None: return
+        try: os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+        try: await asyncio.wait_for(p.wait(), 3)
+        except asyncio.TimeoutError:
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            await p.wait()
+
+    async def stop(self):
+        await self.stop_process(self.browser)
+        await self.stop_process(self.x)
+        self.browser = self.x = None
+        self.frame = b""
+
+    async def ensure(self):
+        self.last_used = time.monotonic()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if self.x is None or self.x.returncode is not None:
+            await self.stop()
+            self.x = await self.spawn("Xvfb", self.display, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-nolisten", "tcp")
+            for _ in range(40):
+                try:
+                    await self.command("xdpyinfo", timeout=1)
+                    break
+                except RuntimeError:
+                    await asyncio.sleep(.1)
+            else:
+                await self.stop()
+                raise RuntimeError("Virtual display failed to start")
+        if self.browser is None or self.browser.returncode is not None:
+            profile = str(self.directory / "profile")
+            Path(profile).mkdir(exist_ok=True)
+            if self.kind == "firefox":
+                args = ["firefox-esr", "--no-remote", "--profile", profile, "--kiosk", "about:blank"]
+            else:
+                args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
+                        "--disable-gpu", "--user-data-dir="+profile, "--kiosk", "about:blank"]
+            self.browser = await self.spawn(*args)
+            log.info("Started %s for room %s", self.kind, self.rid)
+            await asyncio.sleep(.3)
+            if self.browser.returncode is not None:
+                raise RuntimeError("Browser exited; inspect container logs")
+
+    async def capture(self):
+        async with self.lock:
+            await self.ensure()
+            if self.frame and time.monotonic()-self.frame_at < .15:
+                return self.frame
+            self.frame = await self.command("ffmpeg", "-loglevel", "error", "-f", "x11grab",
+                "-video_size", f"{WIDTH}x{HEIGHT}", "-i", self.display, "-frames:v", "1",
+                "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "-")
+            self.frame_at = time.monotonic()
+            return self.frame
+
+    async def input(self, body):
+        # Use complete clicks and key presses, not held state, in this preview.
+        if body.kind == "click":
+            x = min(WIDTH-1, max(0, round(body.x*(WIDTH-1))))
+            y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
+            await self.command("xdotool", "mousemove", str(x), str(y), "click", str(body.button))
+        elif body.kind == "scroll":
+            await self.command("xdotool", "click", "--repeat", "3", "4" if body.y<0 else "5")
+        elif body.kind == "key":
+            if not re.fullmatch(r"(?:ctrl\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", body.key):
+                raise ValueError("Unsupported key")
+            await self.command("xdotool", "key", "--clearmodifiers", body.key)
+        elif body.kind == "text":
+            if not body.text or len(body.text)>500 or any(ord(c)<32 or ord(c)>126 for c in body.text):
+                raise ValueError("Preview supports printable ASCII text only")
+            await self.command("xdotool", "type", "--clearmodifiers", "--", body.text)
+        elif body.kind == "navigate":
+            if not body.text.startswith(("https://","http://")) or any(ord(c)<33 or ord(c)>126 for c in body.text):
+                raise ValueError("Enter an HTTP or HTTPS URL")
+            await self.command("xdotool", "key", "ctrl+l")
+            await self.command("xdotool", "type", "--", body.text)
+            await self.command("xdotool", "key", "Return")
+        else:
+            raise ValueError("Unsupported input")
+
+class Manager:
+    def __init__(self, data):
+        self.data = data
+        self.rooms = {}
+
+    def get(self, rid, kind):
+        if rid not in self.rooms:
+            if len(self.rooms)>=MAX_ROOMS:
+                raise RuntimeError("Maximum active rooms reached")
+            used = {r.display for r in self.rooms.values()}
+            number = next(n for n in range(90, 90+MAX_ROOMS) if f":{n}" not in used)
+            self.rooms[rid] = Runtime(rid, kind, self.data / "profiles" / rid, number)
+        return self.rooms[rid]
+
+    async def cleanup(self):
+        for rid, runtime in list(self.rooms.items()):
+            if time.monotonic()-runtime.last_used>600 and not runtime.lock.locked():
+                async with runtime.lock:
+                    await runtime.stop()
+                    self.rooms.pop(rid, None)
