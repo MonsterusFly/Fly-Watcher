@@ -1,7 +1,7 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.4.0
+    image: fly-watcher:0.1.0-dev.4.1
     network_mode: host
     environment:
       FLY_ICE_IP: ${FLY_ICE_IP:-192.168.3.21}
