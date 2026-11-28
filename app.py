@@ -6,7 +6,7 @@ from browser import Manager
 import asyncio
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.2", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.2.1", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -152,6 +152,7 @@ class BrowserInput(BaseModel):
     kind: str
     x: float = Field(default=0,ge=-1,le=1,allow_inf_nan=False)
     y: float = Field(default=0,ge=-1,le=1,allow_inf_nan=False)
+    delta: float = Field(default=0,ge=-10000,le=10000,allow_inf_nan=False)
     button: int = Field(default=1,ge=1,le=3)
     key: str = Field(default="",max_length=40)
     text: str = Field(default="",max_length=500)
