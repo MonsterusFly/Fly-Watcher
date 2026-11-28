@@ -28,15 +28,16 @@ class Runtime:
 
     async def command(self, *args, timeout=5):
         p = await asyncio.create_subprocess_exec(*args, env=self.env,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            out, _ = await asyncio.wait_for(p.communicate(), timeout)
+            out, err = await asyncio.wait_for(p.communicate(), timeout)
         except asyncio.TimeoutError:
             p.kill()
             await p.wait()
             raise RuntimeError("Display command timed out")
         if p.returncode:
-            raise RuntimeError("Display command failed")
+            log.warning("Room %s: %s failed (%s): %s", self.rid, args[0], p.returncode, err.decode(errors="replace")[:500])
+            raise RuntimeError("Display command failed: "+args[0])
         return out
 
     async def stop_process(self, p):
@@ -53,7 +54,7 @@ class Runtime:
         await self.stop_process(self.browser)
         await self.stop_process(self.wm)
         await self.stop_process(self.x)
-        self.browser = self.x = None
+        self.browser = self.x = self.wm = None
         self.frame = b""
 
     async def ensure(self):
@@ -61,7 +62,7 @@ class Runtime:
         self.directory.mkdir(parents=True, exist_ok=True)
         if self.x is None or self.x.returncode is not None:
             await self.stop()
-            self.x = await self.spawn("Xvfb", self.display, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-nolisten", "tcp")
+            self.x = await self.spawn("Xvfb", self.display, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-nolisten", "tcp", "-noreset")
             for _ in range(40):
                 try:
                     await self.command("xdpyinfo", timeout=1)
@@ -71,30 +72,32 @@ class Runtime:
             else:
                 await self.stop()
                 raise RuntimeError("Virtual display failed to start")
+            await self.command("xset", "s", "off")
             self.wm = await self.spawn("openbox")
             await asyncio.sleep(.2)
         if self.browser is None or self.browser.returncode is not None:
             profile = str(self.directory / "profile")
             Path(profile).mkdir(exist_ok=True)
             if self.kind == "firefox":
-                args = ["firefox-esr", "--no-remote", "--profile", profile, "about:blank"]
+                args = ["firefox-esr", "--no-remote", "--profile", profile, "https://example.com"]
             else:
                 args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
-                        "--disable-gpu", "--user-data-dir="+profile, "--kiosk", "about:blank"]
+                        "--disable-gpu", "--ozone-platform=x11", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--no-default-browser-check", "--start-maximized", "--user-data-dir="+profile, "https://example.com"]
             self.browser = await self.spawn(*args)
             log.info("Started %s for room %s", self.kind, self.rid)
-            await asyncio.sleep(.8)
+            await asyncio.sleep(1.5)
             if self.browser.returncode is not None:
                 raise RuntimeError("Browser exited; inspect container logs")
             try:
-                await self.command("xdotool", "key", "alt+F10") if self.kind == "firefox" else None
+                await self.command("xdotool", "search", "--sync", "--onlyvisible", "--class", "firefox|chromium", "windowactivate", "--sync", "%1", timeout=8)
+                if self.kind == "firefox": await self.command("xdotool", "key", "alt+F10")
             except RuntimeError:
                 pass
 
     async def capture(self):
         async with self.lock:
             await self.ensure()
-            if self.frame and time.monotonic()-self.frame_at < .15:
+            if self.frame and time.monotonic()-self.frame_at < .25:
                 return self.frame
             self.frame = await self.command("ffmpeg", "-loglevel", "error", "-f", "x11grab",
                 "-video_size", f"{WIDTH}x{HEIGHT}", "-i", self.display, "-frames:v", "1",
@@ -109,7 +112,9 @@ class Runtime:
             y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
             await self.command("xdotool", "mousemove", str(x), str(y), "click", str(body.button))
         elif body.kind == "scroll":
-            await self.command("xdotool", "click", "--repeat", "3", "4" if body.y<0 else "5")
+            x = min(WIDTH-1, max(0, round(body.x*(WIDTH-1))))
+            y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
+            await self.command("xdotool", "mousemove", str(x), str(y), "click", "--repeat", "3", "4" if body.delta<0 else "5")
         elif body.kind == "key":
             if not re.fullmatch(r"(?:ctrl\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", body.key):
                 raise ValueError("Unsupported key")
@@ -117,7 +122,7 @@ class Runtime:
         elif body.kind == "text":
             if not body.text or len(body.text)>500 or any(ord(c)<32 or ord(c)>126 for c in body.text):
                 raise ValueError("Preview supports printable ASCII text only")
-            await self.command("xdotool", "type", "--clearmodifiers", "--", body.text)
+            await self.command("xdotool", "type", "--clearmodifiers", "--delay", "5", "--", body.text)
         elif body.kind == "navigate":
             if not body.text.startswith(("https://","http://")) or any(ord(c)<33 or ord(c)>126 for c in body.text):
                 raise ValueError("Enter an HTTP or HTTPS URL")
