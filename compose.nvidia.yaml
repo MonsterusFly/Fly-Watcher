@@ -1,0 +1,6 @@
+services:
+  fly-watcher:
+    environment:
+      FW_GPU: "1"
+      NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
+    gpus: all
