@@ -6,6 +6,31 @@ import aioice.ice
 logging.getLogger('aioice').setLevel(logging.DEBUG)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy
 from aiortc.contrib.media import MediaPlayer, MediaRelay
+from aiortc import MediaStreamTrack
+import av
+
+class ViewerTrack(MediaStreamTrack):
+    # Relay frames are shared objects; each encoder needs its own writable frame.
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.kind = source.kind
+
+    async def recv(self):
+        frame = await self.source.recv()
+        if self.kind == 'video':
+            copy = av.VideoFrame.from_ndarray(frame.to_ndarray(format='yuv420p'), format='yuv420p')
+        else:
+            copy = av.AudioFrame.from_ndarray(frame.to_ndarray(), format=frame.format.name, layout=frame.layout.name)
+            copy.sample_rate = frame.sample_rate
+        copy.pts = frame.pts
+        copy.time_base = frame.time_base
+        return copy
+
+    def stop(self):
+        super().stop()
+        self.source.stop()
+
 
 log = logging.getLogger("uvicorn.error")
 
@@ -15,6 +40,7 @@ class Stream:
         self.video = self.audio = None
         self.relay = MediaRelay()
         self.peers = set()
+        self.tracks = {}
 
     async def start(self):
         if self.video is not None:
@@ -41,7 +67,12 @@ class Stream:
     async def close_peer(self, pc):
         if pc not in self.peers: return
         self.peers.discard(pc)
-        await pc.close()
+        try:
+            await pc.close()
+        finally:
+            for track in self.tracks.pop(pc, []):
+                track.stop()
+        log.info('Room %s peer closed; viewers=%s', self.runtime.rid, len(self.peers))
         if not self.peers:
             self.stop_sources()
 
@@ -69,7 +100,8 @@ class Stream:
             while pc in self.peers:
                 await asyncio.sleep(2)
                 if not alive() or pc.connectionState in ("failed","closed") or (pc.connectionState!="connected" and time.monotonic()-since>25):
-                    await self.close_peer(pc)
+                    async with self.runtime.lock:
+                        await self.close_peer(pc)
                     break
                 if pc.connectionState=="connected":
                     since=time.monotonic()
@@ -77,8 +109,12 @@ class Stream:
         try:
             # Establish the sending tracks and shared ICE transport before applying
             # the browser's bundled offer. Gather explicitly on that transport.
-            pc.addTransceiver(self.relay.subscribe(self.video.video, buffered=False), direction="sendonly")
-            pc.addTransceiver(self.relay.subscribe(self.audio.audio, buffered=True), direction="sendonly")
+            video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False))
+            audio = ViewerTrack(self.relay.subscribe(self.audio.audio, buffered=True))
+            self.tracks[pc] = [video, audio]
+            pc.addTransceiver(video, direction="sendonly")
+            pc.addTransceiver(audio, direction="sendonly")
+            log.info("Room %s peer added; viewers=%s", self.runtime.rid, len(self.peers))
             gatherers = {t.sender.transport.transport.iceGatherer for t in pc.getTransceivers()}
             await asyncio.gather(*(g.gather() for g in gatherers))
             log.info("ICE pre-gather candidate counts: %s", [len(g.getLocalCandidates()) for g in gatherers])
