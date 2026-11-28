@@ -54,6 +54,10 @@ class Stream:
         if len(self.peers)>=8:
             raise RuntimeError("Room viewer limit reached")
         log.info("ICE discovered addresses: %s", aioice.ice.get_host_addresses(use_ipv4=True,use_ipv6=False))
+        remote = [line for line in body.sdp.splitlines() if line.startswith("a=candidate:")]
+        log.info("ICE remote candidate count=%s types=%s", len(remote), [line.split()[7] if len(line.split())>7 else "unknown" for line in remote])
+        if not remote:
+            raise RuntimeError("Viewer offer has no ICE candidates")
         await self.start()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
         self.peers.add(pc)
