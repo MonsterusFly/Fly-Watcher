@@ -1,18 +1,16 @@
 # Fly Watcher
 
-**0.1.0-dev.2: experimental shared-browser preview.** The tested dev.1 baseline is preserved on main and baseline/dev.1.
+**0.1.0-dev.3 — experimental LAN WebRTC preview.** The verified dev.2.2 branch remains unchanged.
 
-From an existing clone:
+Upgrade from your existing clone:
 ```sh
 git fetch origin
-git switch --track origin/dev.2
+git switch --track origin/dev.3
 docker compose up -d --build
 docker compose logs --tail 100
 ```
-Keep your existing .env and Docker volume. Do not use docker compose down -v. Open the server on port 8790, join a room, take control and navigate using the address field.
+Keep .env and the named data volume. Do not use down -v. Join a room, take control, and click Enable audio. The player attempts WebRTC and falls back to JPEG during connection failures. The transport selector allows manual JPEG fallback.
 
-New installs: copy .env.example to .env and configure CREATE_PASSWORD before building.
+720p/30 fps is the initial capture target; actual frame rate depends on system performance. Audio is captured from a separate PulseAudio null sink per room. Software encoding only, no TURN or public access support yet. Each viewer needs a separate encoder, maximum eight peers per room. Host networking is required for direct LAN ICE candidates in this prototype; port 8790 must be free and UDP connectivity permitted. This reduces container network isolation. No public exposure or sensitive accounts: HTTP and disabled Chromium sandbox remain development limitations. Browser rooms are not security isolation boundaries.
 
-This branch uses Xvfb, Firefox ESR or Chromium, FFmpeg JPEG frame capture and xdotool. It supports preliminary clicks, scrolling, ASCII text and keys; it does not yet stream audio or WebRTC. Maximum four active room displays; idle sessions are stopped after ten minutes of no frame requests, with profiles retained. Browser processes share one container and OS user; they are not a security isolation boundary. Chromium sandbox is disabled in this experiment. Use only on a trusted LAN with trusted sites and no sensitive accounts; no public exposure. HTTP credentials are not encrypted. No build or runtime verification has been completed yet.
-
-Rollback: git switch main; docker compose up -d --build. Existing room database is unchanged.
+Rollback: git switch dev.2.2; docker compose up -d --build. No database migration.
