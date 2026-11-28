@@ -7,6 +7,34 @@ logging.getLogger('aioice').setLevel(logging.DEBUG)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 from aiortc import MediaStreamTrack
+import aiortc.rtcrtpsender as sender_module
+from contextvars import ContextVar
+
+# aiortc 1.13.0 uses this factory within each sender task.
+room_bitrate = ContextVar("room_bitrate", default=3000000)
+_original_get_encoder = sender_module.get_encoder
+
+def get_room_encoder(codec):
+    encoder = _original_get_encoder(codec)
+    if codec.mimeType.lower().startswith("video/") and hasattr(encoder, "target_bitrate"):
+        ceiling = room_bitrate.get()
+        encoder.target_bitrate = ceiling
+        # REMB feedback remains active; it may lower the bitrate below the requested ceiling.
+        cls = type(encoder)
+        prop = getattr(cls, "target_bitrate", None)
+        if isinstance(prop, property) and prop.fset:
+            class CappedEncoder(cls):
+                @property
+                def target_bitrate(self):
+                    return prop.fget(self)
+                @target_bitrate.setter
+                def target_bitrate(self, value):
+                    prop.fset(self, min(value, ceiling))
+            encoder = CappedEncoder()
+            encoder.target_bitrate = ceiling
+    return encoder
+
+sender_module.get_encoder = get_room_encoder
 import av
 
 log = logging.getLogger("uvicorn.error")
@@ -77,7 +105,7 @@ class Stream:
             return
         try:
             self.video = await asyncio.to_thread(MediaPlayer, self.runtime.display,
-                format="x11grab", options={"video_size":"1280x720","framerate":"30","draw_mouse":"1"})
+                format="x11grab", options={"video_size":"%dx%d" % self.runtime.dimensions,"framerate":str(self.runtime.quality["fps"]),"draw_mouse":"1"})
             self.audio = await asyncio.to_thread(MediaPlayer, self.runtime.sink+".monitor",
                 format="pulse", options={"sample_rate":"48000","channels":"2"})
             if not self.video.video or not self.audio.audio:
@@ -148,9 +176,17 @@ class Stream:
             gatherers = {t.sender.transport.transport.iceGatherer for t in pc.getTransceivers()}
             await asyncio.gather(*(g.gather() for g in gatherers))
             log.info("ICE pre-gather candidate counts: %s", [len(g.getLocalCandidates()) for g in gatherers])
-            await pc.setRemoteDescription(RTCSessionDescription(sdp=body.sdp,type=body.type))
+            bitrate_token = room_bitrate.set(self.runtime.quality["bitrate"] * 1000)
+            try:
+                await pc.setRemoteDescription(RTCSessionDescription(sdp=body.sdp,type=body.type))
+            finally:
+                room_bitrate.reset(bitrate_token)
             log.info("ICE remote offer media: %s", [line for line in body.sdp.splitlines() if line.startswith(("m=", "a=group:", "a=mid:"))])
-            await pc.setLocalDescription(await pc.createAnswer())
+            bitrate_token = room_bitrate.set(self.runtime.quality["bitrate"] * 1000)
+            try:
+                await pc.setLocalDescription(await pc.createAnswer())
+            finally:
+                room_bitrate.reset(bitrate_token)
             if not any(line.startswith("a=candidate:") for line in pc.localDescription.sdp.splitlines()):
                 log.error("ICE gathering produced no candidates; gathering state=%s", pc.iceGatheringState)
                 raise RuntimeError("No local ICE candidates; inspect UDP bind diagnostics")
