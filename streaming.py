@@ -2,6 +2,17 @@
 import asyncio
 import logging
 import time
+import os
+import aioice.ice
+
+# Limit advertised local ICE interfaces to the configured reachable LAN address.
+_original_addresses = aioice.ice.get_host_addresses
+def lan_addresses(*args, **kwargs):
+    addresses = _original_addresses(*args, **kwargs)
+    preferred = os.getenv('FLY_ICE_IP', '').strip()
+    return [preferred] if preferred and preferred in addresses else addresses
+aioice.ice.get_host_addresses = lan_addresses
+logging.getLogger('aioice').setLevel(logging.INFO)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 
@@ -54,6 +65,9 @@ class Stream:
         await self.start()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.peers.add(pc)
+        @pc.on('connectionstatechange')
+        async def report():
+            log.info('Room %s WebRTC connection=%s ICE=%s', self.runtime.rid, pc.connectionState, pc.iceConnectionState)
         async def watch():
             since = time.monotonic()
             while pc in self.peers:
@@ -70,6 +84,7 @@ class Stream:
             pc.addTrack(self.relay.subscribe(self.audio.audio, buffered=True))
             await pc.setLocalDescription(await pc.createAnswer())
             asyncio.create_task(watch())
+            log.info("WebRTC local ICE candidates: %s", [line for line in pc.localDescription.sdp.splitlines() if line.startswith("a=candidate:")])
             return {"sdp":pc.localDescription.sdp,"type":pc.localDescription.type}
         except Exception:
             await self.close_peer(pc)
