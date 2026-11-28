@@ -1,0 +1,16 @@
+services:
+  fly-watcher:
+    build: .
+    ports:
+      - "8790:8790"
+    environment:
+      CREATE_PASSWORD: ${CREATE_PASSWORD:?Set CREATE_PASSWORD in .env}
+    volumes:
+      - watcher-data:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  watcher-data:
