@@ -6,7 +6,63 @@ import aioice.ice
 logging.getLogger('aioice').setLevel(logging.DEBUG)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy
 from aiortc.contrib.media import MediaPlayer, MediaRelay
+from aiortc import MediaStreamTrack
+import av
+
 log = logging.getLogger("uvicorn.error")
+logging.getLogger("aiortc").setLevel(logging.WARNING)
+logging.getLogger("aiortc").addHandler(logging.StreamHandler())
+
+def copy_frame(frame):
+    # Copy native plane buffers, without numpy or pixel format conversion.
+    if isinstance(frame, av.VideoFrame):
+        result = av.VideoFrame(frame.width, frame.height, frame.format.name)
+        for src, dst in zip(frame.planes, result.planes):
+            raw = bytes(src)
+            if src.line_size == dst.line_size and len(raw) == dst.buffer_size:
+                dst.update(raw)
+            else:
+                data = bytearray(dst.buffer_size)
+                stride = min(src.line_size, dst.line_size)
+                for row in range(min(src.height, dst.height)):
+                    start = row * dst.line_size
+                    data[start:start+stride] = raw[row*src.line_size:row*src.line_size+stride]
+                dst.update(data)
+    elif isinstance(frame, av.AudioFrame):
+        result = av.AudioFrame(format=frame.format.name, layout=frame.layout.name, samples=frame.samples)
+        result.sample_rate = frame.sample_rate
+        for src, dst in zip(frame.planes, result.planes):
+            dst.update(bytes(src)[:dst.buffer_size].ljust(dst.buffer_size, b"\x00"))
+    else:
+        raise TypeError("Unsupported relay frame")
+    result.pts = frame.pts
+    if frame.time_base is not None:
+        result.time_base = frame.time_base
+    return result
+
+class ViewerTrack(MediaStreamTrack):
+    def __init__(self, source):
+        super().__init__()
+        self.kind = source.kind
+        self.source = source
+        self.count = 0
+
+    async def recv(self):
+        frame = await self.source.recv()
+        try:
+            result = copy_frame(frame)
+        except Exception:
+            log.exception("Viewer %s frame copy failed", self.kind)
+            raise
+        self.count += 1
+        if self.count == 1:
+            log.info("Viewer %s first independent frame delivered", self.kind)
+        return result
+
+    def stop(self):
+        super().stop()
+        self.source.stop()
+
 
 class Stream:
     def __init__(self, runtime):
@@ -83,8 +139,8 @@ class Stream:
         try:
             # Establish the sending tracks and shared ICE transport before applying
             # the browser's bundled offer. Gather explicitly on that transport.
-            video = self.relay.subscribe(self.video.video, buffered=False)
-            audio = self.relay.subscribe(self.audio.audio, buffered=True)
+            video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False))
+            audio = ViewerTrack(self.relay.subscribe(self.audio.audio, buffered=True))
             self.tracks[pc] = [video, audio]
             pc.addTransceiver(video, direction="sendonly")
             pc.addTransceiver(audio, direction="sendonly")
