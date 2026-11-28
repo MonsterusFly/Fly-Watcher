@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.3", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.4", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -267,6 +267,7 @@ async def browser_restart(x_session:str|None=Header(None)):
 class Offer(BaseModel):
     sdp: str = Field(max_length=100000)
     type: str
+    profile: Literal["room","high","balanced","low","minimum"] = "room"
 
 @app.get("/browser/ice")
 async def browser_ice(x_session:str|None=Header(None)):
