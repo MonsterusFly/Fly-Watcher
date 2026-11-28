@@ -6,6 +6,6 @@ RUN pip install --no-cache-dir --no-binary=av -r requirements.txt && python -c "
 RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 COPY app.py browser.py streaming.py index.html start.sh ./
 USER watcher
-ENV DATA_DIR=/data
+ENV DATA_DIR=/data XDG_RUNTIME_DIR=/tmp/fw-runtime PULSE_SERVER=unix:/tmp/fw-runtime/pulse/native
 EXPOSE 8790
 CMD ["dbus-run-session","--","sh","/app/start.sh"]
