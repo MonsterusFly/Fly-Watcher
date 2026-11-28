@@ -3,11 +3,12 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from browser import Manager
+from streaming import ice_servers
 import asyncio
 from pydantic import BaseModel, Field
 from typing import Literal
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.2", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -230,6 +231,11 @@ class Offer(BaseModel):
     sdp: str = Field(max_length=100000)
     type: str
 
+@app.get("/browser/ice")
+async def browser_ice(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    return Response(__import__("json").dumps({"iceServers":ice_servers(s["id"],browser=True)}),media_type="application/json",headers={"Cache-Control":"no-store"})
+
 @app.post("/browser/offer")
 async def browser_offer(body:Offer,x_session:str|None=Header(None)):
     s=authenticate(x_session)
@@ -238,7 +244,7 @@ async def browser_offer(body:Offer,x_session:str|None=Header(None)):
     try:
         async with runtime.lock:
             await runtime.ensure()
-            return await runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time())
+            return await runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time(),s["id"])
     except Exception as e:
         import logging
         logging.getLogger("uvicorn.error").exception("WebRTC negotiation failed")
