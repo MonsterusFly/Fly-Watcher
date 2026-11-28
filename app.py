@@ -7,8 +7,11 @@ from streaming import ice_servers
 import asyncio
 from pydantic import BaseModel, Field
 from typing import Literal
+from urllib.parse import urlsplit
+from websockets.exceptions import ConnectionClosed
+from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.2", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.3", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -20,12 +23,44 @@ CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room TEXT, username TEXT
 """)
 sessions, controls, attempts = {}, {}, {}
 manager = Manager(data)
+PUBLIC_ORIGIN = os.getenv("FW_PUBLIC_ORIGIN","").rstrip("/")
+def origin_ok(origin, host, scheme):
+    if not origin:
+        return True
+    return origin == (PUBLIC_ORIGIN or f"{scheme}://{host}")
+
+@app.middleware("http")
+async def security(request: Request, call_next):
+    if request.method not in ("GET","HEAD","OPTIONS") and not origin_ok(request.headers.get("origin"),request.headers.get("host"),request.url.scheme):
+        return Response("Origin denied",status_code=403)
+    # Bound JSON bodies without changing the existing API.
+    if request.method == "POST":
+        try:
+            size=int(request.headers.get("content-length","0"))
+        except ValueError:
+            return Response(status_code=400)
+        if size>131072:
+            return Response(status_code=413)
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["Permissions-Policy"]="camera=(), microphone=(), geolocation=()"
+    response.headers["Cache-Control"]="no-store"
+    response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    return response
+
 @app.on_event("startup")
 async def startup():
     async def reaper():
         while True:
             await asyncio.sleep(30)
             await manager.cleanup()
+            now=time.time()
+            for token,s in list(sessions.items()):
+                if s['expires']<=now: sessions.pop(token,None)
+            for key,(start,count) in list(attempts.items()):
+                if start<now-60: attempts.pop(key,None)
     app.state.reaper=asyncio.create_task(reaper())
 @app.on_event("shutdown")
 async def shutdown():
@@ -54,6 +89,7 @@ def rate(request):
     if len(attempts)>10000:
         for k in list(attempts):
             if attempts[k][0] < now-60: attempts.pop(k,None)
+    if key not in attempts and len(attempts)>=10000: raise HTTPException(429,"Too many requests")
     start, count = attempts.get(key,(now,0))
     if now-start>=60: start,count=now,0
     if count>=12: raise HTTPException(429,"Try again in a minute")
@@ -99,6 +135,7 @@ async def join(rid:str,body:Join,request:Request):
     admin=matches(body.password,r["admin_hash"])
     user=matches(body.password,r["user_hash"])
     if not (admin or user): raise HTTPException(403,"Invalid password")
+    if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
     token=secrets.token_urlsafe(32)
     sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":body.username,"admin":admin,"expires":time.time()+86400,"seen":time.time()}
     return {"token":token}
@@ -252,6 +289,10 @@ async def browser_offer(body:Offer,x_session:str|None=Header(None)):
 
 @app.websocket("/browser/input-ws")
 async def input_ws(ws:WebSocket):
+    scheme="https" if ws.url.scheme=="wss" else "http"
+    if not origin_ok(ws.headers.get("origin"),ws.headers.get("host"),scheme):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     token=None
     try:
@@ -272,10 +313,15 @@ async def input_ws(ws:WebSocket):
                     if not allowed(authenticate(token)): raise HTTPException(403,"Browser control denied")
                     await runtime.input(body)
                 await ws.send_json({"ok":True})
-            except Exception as e:
-                await ws.send_json({"error":str(e)[:160]})
-    except (WebSocketDisconnect,asyncio.TimeoutError,HTTPException):
+            except (WebSocketDisconnect, ConnectionClosed, OSError):
+                break
+            except HTTPException as e:
+                await ws.send_json({"error":str(e.detail)[:160]})
+            except Exception:
+                await ws.send_json({"error":"Input failed"})
+    except (WebSocketDisconnect,ConnectionClosed,OSError,asyncio.TimeoutError,HTTPException):
         pass
     finally:
-        try: await ws.close()
-        except RuntimeError: pass
+        try:
+            if ws.application_state==WebSocketState.CONNECTED: await ws.close()
+        except (RuntimeError,WebSocketDisconnect,ConnectionClosed,OSError): pass
