@@ -2,17 +2,8 @@
 import asyncio
 import logging
 import time
-import os
 import aioice.ice
-
-# Limit advertised local ICE interfaces to the configured reachable LAN address.
-_original_addresses = aioice.ice.get_host_addresses
-def lan_addresses(*args, **kwargs):
-    addresses = _original_addresses(*args, **kwargs)
-    preferred = os.getenv('FLY_ICE_IP', '').strip()
-    return [preferred] if preferred and preferred in addresses else addresses
-aioice.ice.get_host_addresses = lan_addresses
-logging.getLogger('aioice').setLevel(logging.INFO)
+logging.getLogger('aioice').setLevel(logging.DEBUG)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 
@@ -62,6 +53,7 @@ class Stream:
     async def offer(self, body, alive):
         if len(self.peers)>=8:
             raise RuntimeError("Room viewer limit reached")
+        log.info("ICE discovered addresses: %s", aioice.ice.get_host_addresses(use_ipv4=True,use_ipv6=False))
         await self.start()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.peers.add(pc)
@@ -83,6 +75,9 @@ class Stream:
             pc.addTrack(self.relay.subscribe(self.video.video, buffered=False))
             pc.addTrack(self.relay.subscribe(self.audio.audio, buffered=True))
             await pc.setLocalDescription(await pc.createAnswer())
+            if not any(line.startswith("a=candidate:") for line in pc.localDescription.sdp.splitlines()):
+                log.error("ICE gathering produced no candidates; gathering state=%s", pc.iceGatheringState)
+                raise RuntimeError("No local ICE candidates; inspect UDP bind diagnostics")
             asyncio.create_task(watch())
             log.info("WebRTC local ICE candidates: %s", [line for line in pc.localDescription.sdp.splitlines() if line.startswith("a=candidate:")])
             return {"sdp":pc.localDescription.sdp,"type":pc.localDescription.type}
