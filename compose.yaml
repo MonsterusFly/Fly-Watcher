@@ -1,10 +1,13 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.4.1
+    image: fly-watcher:0.1.0-dev.4.2
     network_mode: host
     environment:
       FLY_ICE_IP: ${FLY_ICE_IP:-192.168.3.21}
+      TURN_PUBLIC_HOST: ${TURN_PUBLIC_HOST:-}
+      TURN_LOCAL_HOST: ${TURN_LOCAL_HOST:-192.168.3.21}
+      TURN_SECRET: ${TURN_SECRET:-}
       CREATE_PASSWORD: ${CREATE_PASSWORD:?Set CREATE_PASSWORD in .env}
     volumes:
       - watcher-data:/data
@@ -15,5 +18,37 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+  coturn:
+    image: coturn/coturn:4.6.3
+    profiles: ["internet"]
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:-disabled}
+      - --realm=fly-watcher
+      - --listening-ip=${TURN_LOCAL_HOST:-192.168.3.21}
+      - --relay-ip=${TURN_LOCAL_HOST:-192.168.3.21}
+      - --external-ip=${TURN_PUBLIC_IP:-127.0.0.1}/${TURN_LOCAL_HOST:-192.168.3.21}
+      - --listening-port=3478
+      - --min-port=49160
+      - --max-port=49200
+      - --no-multicast-peers
+      - --no-loopback-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --allowed-peer-ip=${TURN_LOCAL_HOST:-192.168.3.21}
+      - --user-quota=4
+      - --total-quota=32
+      - --max-bps=1000000
+      - --log-file=stdout
 volumes:
   watcher-data:
