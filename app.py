@@ -1,0 +1,132 @@
+import os, secrets, sqlite3, hashlib, hmac, time, re
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.1", docs_url=None, redoc_url=None)
+data = Path(os.getenv("DATA_DIR", "data"))
+data.mkdir(parents=True, exist_ok=True)
+db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room TEXT, username TEXT, message TEXT, created REAL);
+""")
+sessions, controls, attempts = {}, {}, {}
+def digest(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    return salt + ":" + hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384,r=8,p=1).hex()
+def matches(password, value):
+    return hmac.compare_digest(digest(password,value.split(":")[0]),value)
+def room(rid):
+    row = db.execute("SELECT * FROM rooms WHERE id=?",(rid,)).fetchone()
+    if not row: raise HTTPException(404,"Room not found")
+    return row
+def authenticate(token):
+    s = sessions.get(token or "")
+    if not s or s["expires"] < time.time():
+        raise HTTPException(401,"Session expired")
+    return s
+def rate(request):
+    key = request.client.host if request.client else "unknown"
+    now = time.time()
+    if len(attempts)>10000:
+        for k in list(attempts):
+            if attempts[k][0] < now-60: attempts.pop(k,None)
+    start, count = attempts.get(key,(now,0))
+    if now-start>=60: start,count=now,0
+    if count>=12: raise HTTPException(429,"Try again in a minute")
+    attempts[key]=(start,count+1)
+class Create(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    browser: str
+    user_password: str = Field(min_length=8,max_length=128)
+    admin_password: str = Field(min_length=8,max_length=128)
+    create_password: str = Field(max_length=128)
+class Join(BaseModel):
+    username: str = Field(min_length=1,max_length=40)
+    password: str = Field(max_length=128)
+class Chat(BaseModel):
+    message: str = Field(min_length=1,max_length=1000)
+class Control(BaseModel):
+    action: str
+    target: str | None = None
+
+@app.get("/")
+async def index(): return FileResponse(Path(__file__).with_name("index.html"))
+@app.get("/health")
+async def health(): return {"status":"ok","streaming":False}
+@app.get("/rooms")
+async def rooms():
+    return [dict(r) for r in db.execute("SELECT id,name,browser FROM rooms")]
+@app.post("/rooms")
+async def create(body:Create,request:Request):
+    rate(request)
+    expected=os.getenv("CREATE_PASSWORD","")
+    if not expected or not hmac.compare_digest(expected.encode(),body.create_password.encode()):
+        raise HTTPException(403,"Invalid creation password")
+    if body.browser not in ("firefox","chromium") or body.user_password==body.admin_password:
+        raise HTTPException(400,"Choose a browser and distinct passwords")
+    rid=secrets.token_hex(8)
+    db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",(rid,body.name,body.browser,digest(body.user_password),digest(body.admin_password)))
+    db.commit()
+    return {"id":rid}
+@app.post("/rooms/{rid}/join")
+async def join(rid:str,body:Join,request:Request):
+    rate(request)
+    r=room(rid)
+    admin=matches(body.password,r["admin_hash"])
+    user=matches(body.password,r["user_hash"])
+    if not (admin or user): raise HTTPException(403,"Invalid password")
+    token=secrets.token_urlsafe(32)
+    sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":body.username,"admin":admin,"expires":time.time()+86400,"seen":time.time()}
+    return {"token":token}
+def state(rid):
+    return controls.setdefault(rid,{"owner":None,"locked":False,"shared":False})
+@app.get("/state")
+async def get_state(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    s["seen"]=time.time()
+    rid=s["room"]
+    users=[{k:v[k] for k in ("id","username","admin")} for v in sessions.values() if v["room"]==rid and v["seen"]>time.time()-15 and v["expires"]>time.time()]
+    c=state(rid)
+    if c["owner"] not in {u["id"] for u in users}: c["owner"]=None
+    messages=[dict(r) for r in db.execute("SELECT username,message,created FROM chat WHERE room=? ORDER BY id DESC LIMIT 100",(rid,))]
+    r=room(rid)
+    return {"room":{"name":r["name"],"browser":r["browser"]},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":False}
+@app.post("/chat")
+async def chat(body:Chat,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if time.time()-s.get("last_chat",0)<0.5: raise HTTPException(429,"Slow down")
+    s["last_chat"]=time.time()
+    db.execute("INSERT INTO chat(room,username,message,created) VALUES(?,?,?,?)",(s["room"],s["username"],body.message,time.time()))
+    db.commit()
+    return {"ok":True}
+@app.post("/control")
+async def control(body:Control,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    c=state(s["room"])
+    action=body.action
+    if action=="take" and (s["admin"] or (not c["locked"] and c["owner"] in (None,s["id"]))):
+        c["owner"]=s["id"]
+    elif action=="release" and c["owner"]==s["id"]: c["owner"]=None
+    elif s["admin"] and action in ("lock","unlock","shared","exclusive","revoke","grant"):
+        if action=="lock": c.update(locked=True,shared=False,owner=s["id"])
+        elif action=="unlock": c["locked"]=False
+        elif action=="shared": c.update(shared=True,locked=False)
+        elif action=="exclusive": c["shared"]=False
+        elif action=="revoke": c["owner"]=None
+        elif action=="grant":
+            if not any(v["id"]==body.target and v["room"]==s["room"] and v["seen"]>time.time()-15 for v in sessions.values()):
+                raise HTTPException(400,"Participant unavailable")
+            c.update(owner=body.target,locked=False,shared=False)
+    else: raise HTTPException(403,"Control denied")
+    return c
+@app.post("/leave")
+async def leave(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    c=state(s["room"])
+    if c["owner"]==s["id"]: c["owner"]=None
+    sessions.pop(x_session,None)
+    return {"ok":True}
