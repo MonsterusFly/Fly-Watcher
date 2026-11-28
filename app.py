@@ -1,12 +1,12 @@
 import os, secrets, sqlite3, hashlib, hmac, time, re
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi import FastAPI, HTTPException, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from browser import Manager
 import asyncio
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.2.2", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.3", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -73,7 +73,7 @@ class Control(BaseModel):
 @app.get("/")
 async def index(): return FileResponse(Path(__file__).with_name("index.html"))
 @app.get("/health")
-async def health(): return {"status":"ok","streaming":False}
+async def health(): return {"status":"ok","streaming":True}
 @app.get("/rooms")
 async def rooms():
     return [dict(r) for r in db.execute("SELECT id,name,browser FROM rooms")]
@@ -111,7 +111,7 @@ async def get_state(x_session:str|None=Header(None)):
     if c["owner"] not in {u["id"] for u in users}: c["owner"]=None
     messages=[dict(r) for r in db.execute("SELECT username,message,created FROM chat WHERE room=? ORDER BY id DESC LIMIT 100",(rid,))]
     r=room(rid)
-    return {"room":{"name":r["name"],"browser":r["browser"]},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":False}
+    return {"room":{"name":r["name"],"browser":r["browser"]},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":True}
 @app.post("/chat")
 async def chat(body:Chat,x_session:str|None=Header(None)):
     s=authenticate(x_session)
@@ -195,3 +195,51 @@ async def browser_restart(x_session:str|None=Header(None)):
             await runtime.ensure()
     except RuntimeError as e: raise HTTPException(503,str(e))
     return {"ok":True}
+
+class Offer(BaseModel):
+    sdp: str = Field(max_length=100000)
+    type: str
+
+@app.post("/browser/offer")
+async def browser_offer(body:Offer,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if body.type!="offer": raise HTTPException(400,"Expected offer")
+    runtime=runtime_for(s)
+    try:
+        async with runtime.lock:
+            await runtime.ensure()
+            return await runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time())
+    except Exception as e:
+        import logging
+        logging.getLogger("uvicorn.error").exception("WebRTC negotiation failed")
+        raise HTTPException(503,"WebRTC negotiation failed; see server logs")
+
+@app.websocket("/browser/input-ws")
+async def input_ws(ws:WebSocket):
+    await ws.accept()
+    token=None
+    try:
+        token=await asyncio.wait_for(ws.receive_text(),5)
+        authenticate(token)
+        await ws.send_json({"ready":True})
+        while True:
+            raw=await ws.receive_text()
+            if len(raw)>4096: break
+            try:
+                s=authenticate(token)
+                body=BrowserInput.model_validate_json(raw)
+                if not allowed(s): raise HTTPException(403,"Browser control denied")
+                runtime=runtime_for(s)
+                async with runtime.lock:
+                    if not allowed(authenticate(token)): raise HTTPException(403,"Browser control denied")
+                    await runtime.ensure()
+                    if not allowed(authenticate(token)): raise HTTPException(403,"Browser control denied")
+                    await runtime.input(body)
+                await ws.send_json({"ok":True})
+            except Exception as e:
+                await ws.send_json({"error":str(e)[:160]})
+    except (WebSocketDisconnect,asyncio.TimeoutError,HTTPException):
+        pass
+    finally:
+        try: await ws.close()
+        except RuntimeError: pass
