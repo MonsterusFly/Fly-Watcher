@@ -4,6 +4,7 @@ from fastapi import FastAPI, HTTPException, Header, Request, WebSocket, WebSocke
 from fastapi.responses import FileResponse, Response
 from browser import Manager
 from streaming import ice_servers
+from hardware import detect
 import asyncio
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -11,13 +12,14 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.4", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.4.5", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS encoder_preferences(room TEXT PRIMARY KEY, encoder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quality(room TEXT PRIMARY KEY, height INTEGER NOT NULL, fps INTEGER NOT NULL, bitrate INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room TEXT, username TEXT, message TEXT, created REAL);
 """)
@@ -143,11 +145,12 @@ class Quality(BaseModel):
     height: Literal[480,720,1080] = 720
     fps: Literal[15,30,60] = 30
     bitrate: int = Field(default=3000,ge=500,le=3000)
-    encoder: Literal["auto","cpu"] = "auto"
+    encoder: Literal["auto","cpu","h264_nvenc","h264_qsv"] = "auto"
 
 def quality(rid):
     row=db.execute("SELECT height,fps,bitrate FROM quality WHERE room=?",(rid,)).fetchone()
-    return dict(row) if row else {"height":720,"fps":30,"bitrate":3000}
+    mode=db.execute("SELECT encoder FROM encoder_preferences WHERE room=?",(rid,)).fetchone()
+    return {**(dict(row) if row else {"height":720,"fps":30,"bitrate":3000}),"encoder":mode["encoder"] if mode else "auto"}
 
 def state(rid):
     return controls.setdefault(rid,{"owner":None,"locked":False,"shared":False})
@@ -161,7 +164,7 @@ async def get_state(x_session:str|None=Header(None)):
     if c["owner"] not in {u["id"] for u in users}: c["owner"]=None
     messages=[dict(r) for r in db.execute("SELECT username,message,created FROM chat WHERE room=? ORDER BY id DESC LIMIT 100",(rid,))]
     r=room(rid)
-    return {"room":{"name":r["name"],"browser":r["browser"]},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":True,"quality":{**quality(rid),"encoder":"software"}}
+    return {"room":{"name":r["name"],"browser":r["browser"]},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":True,"quality":quality(rid),"hardware":list(detect())}
 @app.post("/chat")
 async def chat(body:Chat,x_session:str|None=Header(None)):
     s=authenticate(x_session)
@@ -218,7 +221,7 @@ async def set_quality(body:Quality,x_session:str|None=Header(None)):
     s=authenticate(x_session)
     if not s["admin"]: raise HTTPException(403,"Admin required")
     runtime=runtime_for(s)
-    new=body.model_dump(exclude={"encoder"})
+    new=body.model_dump()
     async with runtime.lock:
         if new!=runtime.quality:
             if new["height"]!=runtime.quality["height"]:
@@ -227,9 +230,10 @@ async def set_quality(body:Quality,x_session:str|None=Header(None)):
                 await runtime.stream.close()
             runtime.quality=new
             db.execute("INSERT OR REPLACE INTO quality(room,height,fps,bitrate) VALUES(?,?,?,?)",(s["room"],new["height"],new["fps"],new["bitrate"]))
+            db.execute("INSERT OR REPLACE INTO encoder_preferences VALUES(?,?)",(s["room"],new["encoder"]))
             db.commit()
             runtime.frame=b""
-    return {"quality":{**new,"encoder":"software"}}
+    return {"quality":new}
 
 @app.get("/browser/frame")
 async def frame(x_session:str|None=Header(None)):
