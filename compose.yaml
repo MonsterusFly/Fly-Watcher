@@ -1,9 +1,11 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.4.2
+    image: fly-watcher:0.1.0-dev.4.3
     network_mode: host
     environment:
+      FW_BIND_HOST: ${FW_BIND_HOST:-0.0.0.0}
+      FW_PUBLIC_ORIGIN: ${FW_PUBLIC_ORIGIN:-}
       FLY_ICE_IP: ${FLY_ICE_IP:-192.168.3.21}
       TURN_PUBLIC_HOST: ${TURN_PUBLIC_HOST:-}
       TURN_LOCAL_HOST: ${TURN_LOCAL_HOST:-192.168.3.21}
