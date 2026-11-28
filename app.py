@@ -6,7 +6,7 @@ from browser import Manager
 import asyncio
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.2.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.2.2", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
