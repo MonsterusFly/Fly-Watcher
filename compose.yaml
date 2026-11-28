@@ -1,7 +1,7 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.2
+    image: fly-watcher:0.1.0-dev.2.1
     ports:
       - "8790:8790"
     environment:
