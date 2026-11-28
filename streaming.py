@@ -69,17 +69,46 @@ def copy_frame(frame):
         result.time_base = frame.time_base
     return result
 
+VIEWER_PROFILES = {
+    "room": (1080, 60, 3000),
+    "high": (720, 30, 3000),
+    "balanced": (720, 30, 1500),
+    "low": (480, 30, 1000),
+    "minimum": (480, 15, 500),
+}
+
+def viewer_quality(room, profile):
+    h, fps, kbps = VIEWER_PROFILES[profile]
+    return {"height": min(h, room["height"]), "fps": min(fps, room["fps"]),
+            "bitrate": min(kbps, room["bitrate"])}
+
 class ViewerTrack(MediaStreamTrack):
-    def __init__(self, source):
+    def __init__(self, source, quality=None):
         super().__init__()
         self.kind = source.kind
         self.source = source
         self.count = 0
+        self.quality = quality
+        self.next_frame_time = None
 
     async def recv(self):
         frame = await self.source.recv()
+        if self.kind == "video" and self.quality:
+            interval = 1 / self.quality["fps"]
+            while frame.pts is not None and frame.time_base is not None:
+                stamp = float(frame.pts * frame.time_base)
+                if self.next_frame_time is None or stamp < self.next_frame_time - 1:
+                    self.next_frame_time = stamp
+                if stamp + 0.001 >= self.next_frame_time:
+                    self.next_frame_time = max(self.next_frame_time + interval, stamp)
+                    break
+                frame = await self.source.recv()
         try:
             result = copy_frame(frame)
+            if self.kind == "video" and self.quality and result.height > self.quality["height"]:
+                height = self.quality["height"]
+                width = round(result.width * height / result.height / 2) * 2
+                result = result.reformat(width=width, height=height, format="yuv420p")
         except Exception:
             log.exception("Viewer %s frame copy failed", self.kind)
             raise
@@ -112,6 +141,7 @@ class Stream:
         self.relay = MediaRelay()
         self.peers = set()
         self.tracks = {}
+        self.identities = {}
 
     async def start(self):
         if self.video is not None:
@@ -138,6 +168,7 @@ class Stream:
     async def close_peer(self, pc):
         if pc not in self.peers: return
         self.peers.discard(pc)
+        self.identities.pop(pc, None)
         try:
             await pc.close()
         finally:
@@ -153,6 +184,11 @@ class Stream:
         self.stop_sources()
 
     async def offer(self, body, alive, identity):
+        # A replacement offer from the same viewing session must not accumulate peers.
+        for old, owner in list(self.identities.items()):
+            if owner == identity:
+                await self.close_peer(old)
+        settings = viewer_quality(self.runtime.quality, body.profile)
         if len(self.peers)>=8:
             raise RuntimeError("Room viewer limit reached")
         log.info("ICE discovered addresses: %s", aioice.ice.get_host_addresses(use_ipv4=True,use_ipv6=False))
@@ -163,6 +199,7 @@ class Stream:
         await self.start()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in ice_servers(identity)], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
         self.peers.add(pc)
+        self.identities[pc] = identity
         @pc.on('connectionstatechange')
         async def report():
             log.info('Room %s WebRTC connection=%s ICE=%s', self.runtime.rid, pc.connectionState, pc.iceConnectionState)
@@ -180,7 +217,7 @@ class Stream:
         try:
             # Establish the sending tracks and shared ICE transport before applying
             # the browser's bundled offer. Gather explicitly on that transport.
-            video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False))
+            video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False), settings)
             audio = ViewerTrack(self.relay.subscribe(self.audio.audio, buffered=True))
             self.tracks[pc] = [video, audio]
             pc.addTransceiver(video, direction="sendonly")
@@ -189,13 +226,13 @@ class Stream:
             gatherers = {t.sender.transport.transport.iceGatherer for t in pc.getTransceivers()}
             await asyncio.gather(*(g.gather() for g in gatherers))
             log.info("ICE pre-gather candidate counts: %s", [len(g.getLocalCandidates()) for g in gatherers])
-            bitrate_token = room_bitrate.set(self.runtime.quality["bitrate"] * 1000)
+            bitrate_token = room_bitrate.set(settings["bitrate"] * 1000)
             try:
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=body.sdp,type=body.type))
             finally:
                 room_bitrate.reset(bitrate_token)
             log.info("ICE remote offer media: %s", [line for line in body.sdp.splitlines() if line.startswith(("m=", "a=group:", "a=mid:"))])
-            bitrate_token = room_bitrate.set(self.runtime.quality["bitrate"] * 1000)
+            bitrate_token = room_bitrate.set(settings["bitrate"] * 1000)
             try:
                 await pc.setLocalDescription(await pc.createAnswer())
             finally:
@@ -205,7 +242,7 @@ class Stream:
                 raise RuntimeError("No local ICE candidates; inspect UDP bind diagnostics")
             asyncio.create_task(watch())
             log.info("WebRTC local ICE candidates: %s", [line for line in pc.localDescription.sdp.splitlines() if line.startswith("a=candidate:")])
-            return {"sdp":pc.localDescription.sdp,"type":pc.localDescription.type}
+            return {"sdp":pc.localDescription.sdp,"type":pc.localDescription.type,"quality":settings}
         except Exception:
             await self.close_peer(pc)
             raise
