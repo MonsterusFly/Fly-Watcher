@@ -72,9 +72,10 @@ async function connectStream(){
  peer=p;peerToken=current;nextAttempt=Date.now()+5000;
  const media=new MediaStream();$('live').srcObject=media;
  p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
+ p.oniceconnectionstatechange=()=>{if(peer===p)$('rtcStats').textContent='ICE: '+p.iceConnectionState};
  p.ontrack=e=>{if(peer===p)media.addTrack(e.track)};
  const timer=setTimeout(()=>{if(peer===p&&p.connectionState!=='connected'){closeStream();$('rtcStats').textContent='WebRTC timed out; retrying with JPEG fallback'}},20000);
- p.onconnectionstatechange=()=>{if(peer!==p)return;if(p.connectionState==='connected'){clearTimeout(timer);$('live').hidden=false;$('preview').hidden=true;$('live').play().catch(()=>{});$('frameStatus').textContent='WebRTC connected';}else if(['failed','closed','disconnected'].includes(p.connectionState)){clearTimeout(timer);closeStream();}};
+ p.onconnectionstatechange=()=>{if(peer!==p)return;$('rtcStats').textContent='WebRTC: '+p.connectionState+' / ICE: '+p.iceConnectionState;if(p.connectionState==='connected'){clearTimeout(timer);$('live').hidden=false;$('preview').hidden=true;$('live').play().catch(()=>{});$('frameStatus').textContent='WebRTC connected';}else if(['failed','closed','disconnected'].includes(p.connectionState)){clearTimeout(timer);closeStream();}};
  try{
   await p.setLocalDescription(await p.createOffer());
   if(p.iceGatheringState!=='complete')await new Promise(resolve=>{const check=()=>{if(p.iceGatheringState==='complete'){p.removeEventListener('icegatheringstatechange',check);resolve()}};p.addEventListener('icegatheringstatechange',check);setTimeout(resolve,4000)});
