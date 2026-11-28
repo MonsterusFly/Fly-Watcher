@@ -6,6 +6,8 @@ import signal
 import time
 import logging
 from pathlib import Path
+from Xlib import X, display
+from Xlib.ext import xtest
 
 log = logging.getLogger("uvicorn.error")
 WIDTH, HEIGHT = 1280, 720
@@ -57,6 +59,24 @@ class Runtime:
         self.browser = self.x = self.wm = None
         self.frame = b""
 
+    def clear_chromium_locks(self, profile):
+        # Only called before launching, under the room runtime lock.
+        # Refuse cleanup if a live process in this container owns this profile.
+        marker = ("--user-data-dir="+profile).encode()
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit(): continue
+            try:
+                args = (proc/"cmdline").read_bytes().split(b"\x00")
+            except (OSError, PermissionError):
+                continue
+            if marker in args:
+                raise RuntimeError("Chromium profile still has a live process; restart container")
+        for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            lock = Path(profile)/name
+            if lock.is_symlink() or lock.is_file():
+                lock.unlink()
+                log.info("Removed stale Chromium %s in room %s", name, self.rid)
+
     async def ensure(self):
         self.last_used = time.monotonic()
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -81,6 +101,7 @@ class Runtime:
             if self.kind == "firefox":
                 args = ["firefox-esr", "--no-remote", "--profile", profile, "https://example.com"]
             else:
+                self.clear_chromium_locks(profile)
                 args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
                         "--disable-gpu", "--ozone-platform=x11", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--no-default-browser-check", "--start-maximized", "--user-data-dir="+profile, "https://example.com"]
             self.browser = await self.spawn(*args)
@@ -107,14 +128,20 @@ class Runtime:
 
     async def input(self, body):
         # Use complete clicks and key presses, not held state, in this preview.
-        if body.kind == "click":
+        if body.kind in ("move", "click", "scroll"):
             x = min(WIDTH-1, max(0, round(body.x*(WIDTH-1))))
             y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
-            await self.command("xdotool", "mousemove", str(x), str(y), "click", str(body.button))
-        elif body.kind == "scroll":
-            x = min(WIDTH-1, max(0, round(body.x*(WIDTH-1))))
-            y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
-            await self.command("xdotool", "mousemove", str(x), str(y), "click", "--repeat", "3", "4" if body.delta<0 else "5")
+            d = display.Display(self.display)
+            try:
+                xtest.fake_input(d, X.MotionNotify, x=x, y=y)
+                if body.kind != "move":
+                    button = body.button if body.kind == "click" else (4 if body.delta<0 else 5)
+                    for _ in range(1 if body.kind == "click" else 3):
+                        xtest.fake_input(d, X.ButtonPress, button)
+                        xtest.fake_input(d, X.ButtonRelease, button)
+                d.sync()
+            finally:
+                d.close()
         elif body.kind == "key":
             if not re.fullmatch(r"(?:ctrl\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", body.key):
                 raise ValueError("Unsupported key")
@@ -122,12 +149,12 @@ class Runtime:
         elif body.kind == "text":
             if not body.text or len(body.text)>500 or any(ord(c)<32 or ord(c)>126 for c in body.text):
                 raise ValueError("Preview supports printable ASCII text only")
-            await self.command("xdotool", "type", "--clearmodifiers", "--delay", "5", "--", body.text)
+            await self.command("xdotool", "type", "--clearmodifiers", "--delay", "5", body.text)
         elif body.kind == "navigate":
             if not body.text.startswith(("https://","http://")) or any(ord(c)<33 or ord(c)>126 for c in body.text):
                 raise ValueError("Enter an HTTP or HTTPS URL")
             await self.command("xdotool", "key", "ctrl+l")
-            await self.command("xdotool", "type", "--", body.text)
+            await self.command("xdotool", "type", body.text)
             await self.command("xdotool", "key", "Return")
         else:
             raise ValueError("Unsupported input")
