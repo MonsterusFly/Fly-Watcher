@@ -15,8 +15,9 @@ WIDTH, HEIGHT = 1280, 720
 MAX_ROOMS = 4
 
 class Runtime:
-    def __init__(self, rid, kind, directory, number):
+    def __init__(self, rid, kind, directory, number, quality):
         self.rid, self.kind, self.directory = rid, kind, directory
+        self.quality = dict(quality)
         self.display = f":{number}"
         self.env = dict(os.environ, DISPLAY=self.display, HOME=str(directory))
         self.x = self.browser = self.wm = None
@@ -28,6 +29,11 @@ class Runtime:
         self.sink_module = None
         self.env["PULSE_SINK"] = self.sink
         self.stream = Stream(self)
+
+    @property
+    def dimensions(self):
+        h=self.quality["height"]
+        return {480:(854,480),720:(1280,720),1080:(1920,1080)}[h]
 
     async def spawn(self, *args):
         return await asyncio.create_subprocess_exec(*args, env=self.env,
@@ -92,7 +98,7 @@ class Runtime:
         self.directory.mkdir(parents=True, exist_ok=True)
         if self.x is None or self.x.returncode is not None:
             await self.stop()
-            self.x = await self.spawn("Xvfb", self.display, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-nolisten", "tcp", "-noreset")
+            self.x = await self.spawn("Xvfb", self.display, "-screen", "0", f"{self.dimensions[0]}x{self.dimensions[1]}x24", "-nolisten", "tcp", "-noreset")
             for _ in range(40):
                 try:
                     await self.command("xdpyinfo", timeout=1)
@@ -133,7 +139,7 @@ class Runtime:
             if self.frame and time.monotonic()-self.frame_at < .25:
                 return self.frame
             self.frame = await self.command("ffmpeg", "-loglevel", "error", "-f", "x11grab",
-                "-video_size", f"{WIDTH}x{HEIGHT}", "-i", self.display, "-frames:v", "1",
+                "-video_size", f"{self.dimensions[0]}x{self.dimensions[1]}", "-i", self.display, "-frames:v", "1",
                 "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "-")
             self.frame_at = time.monotonic()
             return self.frame
@@ -141,6 +147,7 @@ class Runtime:
     async def input(self, body):
         # Use complete clicks and key presses, not held state, in this preview.
         if body.kind in ("move", "click", "scroll"):
+            WIDTH, HEIGHT = self.dimensions
             x = min(WIDTH-1, max(0, round(body.x*(WIDTH-1))))
             y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
             d = display.Display(self.display)
@@ -155,7 +162,7 @@ class Runtime:
             finally:
                 d.close()
         elif body.kind == "key":
-            if not re.fullmatch(r"(?:ctrl\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", body.key):
+            if not re.fullmatch(r"(?:(?:ctrl|alt)\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", body.key):
                 raise ValueError("Unsupported key")
             await self.command("xdotool", "key", "--clearmodifiers", body.key)
         elif body.kind == "text":
@@ -176,13 +183,13 @@ class Manager:
         self.data = data
         self.rooms = {}
 
-    def get(self, rid, kind):
+    def get(self, rid, kind, quality):
         if rid not in self.rooms:
             if len(self.rooms)>=MAX_ROOMS:
                 raise RuntimeError("Maximum active rooms reached")
             used = {r.display for r in self.rooms.values()}
             number = next(n for n in range(90, 90+MAX_ROOMS) if f":{n}" not in used)
-            self.rooms[rid] = Runtime(rid, kind, self.data / "profiles" / rid, number)
+            self.rooms[rid] = Runtime(rid, kind, self.data / "profiles" / rid, number, quality)
         return self.rooms[rid]
 
     async def cleanup(self):
