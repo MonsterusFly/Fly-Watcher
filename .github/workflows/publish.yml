@@ -56,11 +56,31 @@ jobs:
           token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er '.token')
           echo "::add-mask::$token"
           verify() {
-            curl -fsS --retry 3 -H "Authorization: Bearer $token" -H "Accept: $media" "https://ghcr.io/v2/$repo/manifests/$1" | jq -er --arg media "$media" --arg config "$(docker image inspect fly-watcher:test --format '{{.Id}}')" 'select(.mediaType == $media and .config.digest == $config) | .config.digest'
+            local tag="$1" manifest config
+            echo "Verifying Schema 2 manifest for $tag" >&2
+            manifest=$(curl -fsS --retry 3 -H "Authorization: Bearer $token" -H "Accept: $media" "https://ghcr.io/v2/$repo/manifests/$tag")
+            echo "$manifest" | jq '{schemaVersion,mediaType,config:.config.digest}' >&2
+            config=$(echo "$manifest" | jq -er --arg media "$media" 'select(.schemaVersion == 2 and .mediaType == $media) | .config.digest')
+            curl -fsSL --retry 3 -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repo/blobs/$config" -o "$RUNNER_TEMP/fw-config.json"
+            test "sha256:$(sha256sum "$RUNNER_TEMP/fw-config.json" | cut -d ' ' -f1)" = "$config"
+            jq -e --arg sha "$GITHUB_SHA" '.config.Labels["org.opencontainers.image.revision"] == $sha' "$RUNNER_TEMP/fw-config.json" >/dev/null
+            echo "Verified revision $GITHUB_SHA; configuration $config" >&2
+            printf '%s' "$config"
           }
-          verify "sha-$GITHUB_SHA"
+          candidate=$(verify "sha-$GITHUB_SHA")
+          # Conversion can legitimately change the configuration digest. Compare
+          # runtime content and metadata with the tested local image instead.
+          docker image inspect fly-watcher:test > "$RUNNER_TEMP/fw-local.json"
+          jq -e --slurpfile local "$RUNNER_TEMP/fw-local.json" '
+            .rootfs.diff_ids == $local[0][0].RootFS.Layers and
+            .config.Env == $local[0][0].Config.Env and
+            .config.Cmd == $local[0][0].Config.Cmd and
+            .config.User == $local[0][0].Config.User and
+            .config.Entrypoint == $local[0][0].Config.Entrypoint and
+            .config.WorkingDir == $local[0][0].Config.WorkingDir
+          ' "$RUNNER_TEMP/fw-config.json" >/dev/null
           skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:$version"
-          verify "$version"
+          test "$(verify "$version")" = "$candidate"
           skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:unraid"
-          verify unraid
+          test "$(verify unraid)" = "$candidate"
           echo "Published verified Docker Schema 2 manifests for $image:$version, :sha-$GITHUB_SHA and :unraid" >> "$GITHUB_STEP_SUMMARY"
