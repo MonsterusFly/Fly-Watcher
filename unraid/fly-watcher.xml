@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Fly-Watcher</Name>
+  <Repository>fly-watcher:0.1.0-dev.6.0</Repository>
+  <Network>host</Network>
+  <Privileged>false</Privileged>
+  <WebUI>http://[IP]:[PORT:8790]/</WebUI>
+  <Overview>Single-container Fly Watcher with integrated TURN. Build the local image before installing. Existing data must be migrated explicitly.</Overview>
+  <Category>MediaApp:Video Tools:</Category>
+  <ExtraParams>--init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true</ExtraParams>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/fly-watcher-data" Mode="rw" Description="Persistent data directory, writable by UID 10001" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/fly-watcher-data</Config>
+  <Config Name="Web port" Target="8790" Default="8790" Mode="tcp" Type="Port" Display="always" Required="true" Mask="false">8790</Config>
+  <Config Name="Intel GPU (optional)" Target="/dev/dri" Default="" Mode="" Type="Device" Display="advanced" Required="false" Mask="false"></Config>
+</Container>
