@@ -8,6 +8,7 @@ from hardware import detect
 import diagnostics
 import extensions
 import maintenance
+import administration
 import browser_management
 import json
 import asyncio
@@ -17,13 +18,15 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.3", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.7", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS server_limits(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stopped_rooms(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS browser_settings(room TEXT PRIMARY KEY, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS browser_bookmarks(room TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(room,id));
 CREATE TABLE IF NOT EXISTS server_appearance(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
@@ -203,6 +206,7 @@ async def join(rid:str,body:Join,request:Request):
     admin=super_admin or matches(body.password,r["admin_hash"])
     user=matches(body.password,r["user_hash"])
     if not (admin or user): raise HTTPException(403,"Invalid password")
+    if not super_admin and (server_limits()["maintenance"] or room_stopped(rid)): raise HTTPException(503,"Room temporarily unavailable")
     if settings(rid)["archived"]: raise HTTPException(404,"Room unavailable")
     if not admin and len(occupants(rid))>=settings(rid)["capacity"]: raise HTTPException(409,"Room full")
     if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
@@ -301,6 +305,8 @@ def extension_selection(rid):
 
 def runtime_for(s):
     r=room(s["room"])
+    if room_stopped(r["id"]): raise HTTPException(503,"Room stopped by server administrator")
+    if r["id"] not in manager.rooms and len(manager.rooms)>=server_limits()["max_rooms"]: raise HTTPException(503,"Active room limit reached")
     try:
         runtime=manager.get(r["id"],r["browser"],quality(r["id"]),effective_extensions(r["id"]))
         runtime.browser_settings=browser_config(r["id"])
@@ -579,7 +585,7 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
     # Remove the room from service, but keep the profile directory on disk.
     # No filesystem removal is performed by the web application.
     with db:
-        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions","extension_safe_mode","browser_settings","browser_bookmarks"):
+        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions","extension_safe_mode","browser_settings","browser_bookmarks","stopped_rooms"):
             db.execute(f"DELETE FROM {table} WHERE room=?",(rid,))
         db.execute("DELETE FROM rooms WHERE id=?",(rid,))
     await disconnect_members(rid,lambda t,v:True)
@@ -827,4 +833,170 @@ async def browser_bookmark(body:BookmarkEdit,x_session:str|None=Header(None)):
             if db.execute("SELECT COUNT(*) FROM browser_bookmarks WHERE room=?",(rid,)).fetchone()[0]>=100: raise HTTPException(409,"Maximum 100 bookmarks per room")
             db.execute("INSERT INTO browser_bookmarks VALUES(?,?,?,?)",(rid,secrets.token_hex(8),body.name.strip(),body.url))
     db.commit()
+    return {"ok":True}
+
+# Super-admin dashboard sessions are independent of room sessions.
+admin_sessions={}
+def server_limits():
+    row=db.execute("SELECT config FROM server_limits WHERE id=1").fetchone()
+    return json.loads(row["config"]) if row else {"maintenance":False,"max_rooms":4}
+def room_stopped(rid):
+    return db.execute("SELECT 1 FROM stopped_rooms WHERE room=?",(rid,)).fetchone() is not None
+def dashboard_auth(token):
+    now=time.time()
+    for key,expiry in list(admin_sessions.items()):
+        if expiry<=now: admin_sessions.pop(key,None)
+    if not token or token not in admin_sessions: raise HTTPException(401,"Dashboard login required")
+    return token
+
+class ServerLimits(BaseModel):
+    maintenance: bool=False
+    max_rooms: int=Field(default=4,ge=1,le=4)
+class DashboardAction(BaseModel):
+    action: Literal["start","stop","restart","edit","archive","restore","delete","disconnect","revoke","backup","restore_backup","delete_backup","extensions","update","reinstall","rollback","clear","safe_on","safe_off"]
+    room: str=Field(pattern=r"^[a-f0-9]{16}$")
+    name: str=Field(default="",max_length=80)
+    visibility: Literal["listed","unlisted"]="listed"
+    capacity: int=Field(default=8,ge=1,le=8)
+    target: str=Field(default="",max_length=32)
+    backup: str=Field(default="",max_length=32)
+    key: ExtensionKey|None=None
+    selected: list[ExtensionKey]=Field(default_factory=list,max_length=3)
+    confirm: str=Field(default="",max_length=80)
+
+@app.get("/administration")
+async def administration_page():
+    return FileResponse(Path(__file__).with_name("administration.html"))
+
+@app.post("/administration/login")
+async def dashboard_login(body:SuperDirectory,request:Request):
+    rate(request)
+    if not super_password(body.password): raise HTTPException(403,"Invalid server administrator password")
+    now=time.time()
+    for key,expiry in list(admin_sessions.items()):
+        if expiry<=now: admin_sessions.pop(key,None)
+    if len(admin_sessions)>=32: raise HTTPException(429,"Dashboard session limit reached")
+    token=secrets.token_urlsafe(32)
+    admin_sessions[token]=now+1800
+    administration.event("Dashboard login")
+    return {"token":token,"expires_in":1800}
+
+@app.post("/administration/logout")
+async def dashboard_logout(x_admin:str|None=Header(None)):
+    admin_sessions.pop(x_admin,None)
+    return {"ok":True}
+
+async def dashboard_report(include_storage=False):
+    rows=[]
+    for r in db.execute("SELECT id,name,browser FROM rooms").fetchall():
+        rid=r["id"]; runtime=manager.rooms.get(rid)
+        peers=(await diagnostics.snapshot(manager,rid,sessions))["room"]["viewers"] if runtime else []
+        rows.append({**dict(r),**settings(rid),"stopped":room_stopped(rid),
+            "running":bool(runtime and runtime.browser and runtime.browser.returncode is None),
+            "users":[{k:s[k] for k in ("id","username","admin","super_admin")} for s in occupants(rid)],
+            "control":dict(state(rid)),"quality":quality(rid),"peers":peers,
+            "extensions":extension_selection(rid),"safe_mode":safe_mode(rid),
+            "backups":maintenance.backups(data/"profile-backups"/rid),
+            "job":{k:v for k,v in maintenance.jobs.get(rid,{}).items() if k in ("running","stage","received","total")}})
+    report={"version":app.version,"uptime_seconds":int(time.monotonic()-administration.STARTED),
+            "system":dict(diagnostics.latest),"history":list(diagnostics.history),"hardware":list(detect()),
+            "limits":server_limits(),"rooms":rows,"events":list(administration.events)}
+    if include_storage: report["storage"]=await asyncio.to_thread(administration.storage,data)
+    return report
+
+@app.get("/administration/state")
+async def dashboard_state(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    return await dashboard_report()
+
+@app.get("/administration/storage")
+async def dashboard_storage(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    return await asyncio.to_thread(administration.storage,data)
+
+@app.get("/administration/diagnostics")
+async def dashboard_diagnostics(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    # Do not export room names, IDs, usernames, URLs or raw logs.
+    report=await dashboard_report(True)
+    report.pop("events",None)
+    report["rooms"]=[{k:r[k] for k in ("browser","running","stopped","quality","peers","extensions","safe_mode")} for r in report["rooms"]]
+    return Response(diagnostics.archive(report),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=fly-watcher-server-diagnostics.zip"})
+
+@app.post("/administration/limits")
+async def dashboard_limits(body:ServerLimits,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    db.execute("INSERT OR REPLACE INTO server_limits VALUES(1,?)",(body.model_dump_json(),))
+    db.commit()
+    administration.event("Server limits updated")
+    return server_limits()
+
+@app.post("/administration/create")
+async def dashboard_create(body:Create,request:Request,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    # Reuse established creation validation and password confirmation.
+    result=await create(body,request)
+    administration.event("Room created")
+    return result
+
+@app.post("/administration/action")
+async def dashboard_action(body:DashboardAction,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    rid=body.room;r=room(rid);q=settings(rid);action=body.action
+    if maintenance.jobs.get(rid,{}).get("running"): raise HTTPException(409,"Room maintenance already running")
+    if action in ("archive","delete","restore_backup","delete_backup") and body.confirm!=r["name"]:
+        raise HTTPException(409,"Type the exact room name to confirm")
+    if q["archived"] and action not in ("restore","delete","edit","delete_backup"):
+        raise HTTPException(409,"Restore archived room first")
+    if action=="edit":
+        if not body.name.strip(): raise HTTPException(400,"Room name required")
+        with db:
+            db.execute("UPDATE rooms SET name=? WHERE id=?",(body.name.strip(),rid))
+            db.execute("INSERT OR REPLACE INTO room_settings VALUES(?,?,?,?)",(rid,body.visibility,body.capacity,q["archived"]))
+    elif action=="restore":
+        with db: db.execute("UPDATE room_settings SET archived=0 WHERE room=?",(rid,))
+    elif action in ("stop","archive","delete"):
+        # Gate new joins and runtime allocation before disconnecting current members.
+        with db:
+            db.execute("INSERT OR IGNORE INTO stopped_rooms VALUES(?)",(rid,))
+            if action=="archive": db.execute("INSERT OR REPLACE INTO room_settings VALUES(?,?,?,1)",(rid,q["visibility"],q["capacity"]))
+            if action=="delete":
+                for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions","extension_safe_mode","browser_settings","browser_bookmarks","stopped_rooms"):
+                    db.execute(f"DELETE FROM {table} WHERE room=?",(rid,))
+                db.execute("DELETE FROM rooms WHERE id=?",(rid,))
+        await disconnect_members(rid,lambda t,s:True)
+        runtime=manager.rooms.get(rid)
+        if runtime:
+            async with runtime.lock:
+                await runtime.stop()
+                manager.rooms.pop(rid,None)
+        controls.pop(rid,None)
+    elif action in ("start","restart"):
+        if rid not in manager.rooms and len(manager.rooms)>=server_limits()["max_rooms"]: raise HTTPException(409,"Active room limit reached")
+        try:
+            runtime=manager.get(rid,r["browser"],quality(rid),effective_extensions(rid))
+            async with runtime.lock:
+                if action=="restart": await runtime.stop()
+                runtime.browser_settings=browser_config(rid)
+                await runtime.ensure()
+                with db: db.execute("DELETE FROM stopped_rooms WHERE room=?",(rid,))
+        except RuntimeError as e: raise HTTPException(503,str(e))
+    elif action=="disconnect":
+        if not any(s["room"]==rid and s["id"]==body.target for s in sessions.values()): raise HTTPException(404,"Session not found")
+        await disconnect_members(rid,lambda t,s:s["id"]==body.target)
+    elif action=="revoke":
+        state(rid).update(owner=None,shared=False,locked=True)
+    elif action=="delete_backup":
+        root=data/"profile-backups"/rid
+        if body.backup not in maintenance.backups(root): raise HTTPException(404,"Backup not found")
+        await asyncio.to_thread(maintenance.remove,root/body.backup)
+    else:
+        mapped={"restore_backup":"restore","extensions":"select"}.get(action,action)
+        if action=="backup":
+            usage=await asyncio.to_thread(administration.storage,data)
+            if usage["free_bytes"]<1024**3: raise HTTPException(409,"Less than 1 GiB free storage")
+        result=await perform_maintenance(rid,MaintenanceRequest(action=mapped,key=body.key,backup=body.backup or None,selected=body.selected))
+        administration.event("Room maintenance: "+action)
+        return result
+    administration.event("Room action: "+action)
     return {"ok":True}
