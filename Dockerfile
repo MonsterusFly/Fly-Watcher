@@ -1,4 +1,7 @@
 FROM python:3.12-slim-trixie
+LABEL org.opencontainers.image.source="https://github.com/MonsterusFly/Fly-Watcher"
+LABEL org.opencontainers.image.title="Fly Watcher"
+LABEL org.opencontainers.image.version="0.1.0-dev.6.1"
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends coturn iproute2 chromium firefox-esr xvfb x11-utils x11-xserver-utils dbus-x11 xdotool xclip ffmpeg openbox fonts-liberation ca-certificates pulseaudio pulseaudio-utils build-essential pkg-config libavdevice-dev libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libswscale-dev libswresample-dev && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
