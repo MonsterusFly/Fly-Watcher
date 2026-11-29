@@ -81,7 +81,7 @@ def digest(password, salt=None):
     return salt + ":" + hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384,r=8,p=1).hex()
 def super_password(password):
     expected=os.getenv('SUPER_ADMIN_PASSWORD','')
-    return len(expected)>=16 and hmac.compare_digest(expected.encode(),password.encode())
+    return bool(expected) and hmac.compare_digest(expected.encode(),password.encode())
 
 def matches(password, value):
     return hmac.compare_digest(digest(password,value.split(":")[0]),value)
@@ -117,7 +117,7 @@ class Create(BaseModel):
     name: str = Field(min_length=1,max_length=80)
     browser: str
     user_password: str = Field(default="",max_length=128)
-    admin_password: str = Field(min_length=8,max_length=128)
+    admin_password: str = Field(max_length=128)
     create_password: str = Field(max_length=128)
     visibility: Literal["listed","unlisted"] = "listed"
     capacity: int = Field(default=8,ge=1,le=8)
@@ -160,6 +160,7 @@ async def create(body:Create,request:Request):
     expected=os.getenv("CREATE_PASSWORD","")
     if not expected or not hmac.compare_digest(expected.encode(),body.create_password.encode()):
         raise HTTPException(403,"Invalid creation password")
+    if not body.admin_password: raise HTTPException(400,"Administrator password is required")
     if body.browser not in ("firefox","chromium") or body.user_password==body.admin_password:
         raise HTTPException(400,"Choose a browser and distinct passwords")
     rid=secrets.token_hex(8)
@@ -414,7 +415,7 @@ class RoomEdit(BaseModel):
 class PasswordChange(BaseModel):
     current_admin_password: str = Field(max_length=128)
     user_password: str = Field(default="",max_length=128)
-    admin_password: str = Field(min_length=8,max_length=128)
+    admin_password: str = Field(max_length=128)
 class Kick(BaseModel):
     target: str = Field(max_length=32)
 class ArchiveRoom(BaseModel):
@@ -457,6 +458,7 @@ async def change_passwords(body:PasswordChange,request:Request,x_session:str|Non
     rate(request)
     rid=s["room"]
     if not (matches(body.current_admin_password,room(rid)["admin_hash"]) or (s.get("super_admin") and super_password(body.current_admin_password))): raise HTTPException(403,"Invalid administrator password")
+    if not body.admin_password: raise HTTPException(400,"Administrator password is required")
     if body.user_password==body.admin_password: raise HTTPException(400,"Use distinct passwords")
     db.execute("UPDATE rooms SET user_hash=?,admin_hash=? WHERE id=?",(digest(body.user_password),digest(body.admin_password),rid))
     db.execute("DELETE FROM public_rooms WHERE room=?",(rid,))
