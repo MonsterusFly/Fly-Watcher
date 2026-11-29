@@ -10,6 +10,7 @@ from Xlib import X, display
 from Xlib.ext import xtest
 from streaming import Stream
 import extensions
+import browser_management
 
 log = logging.getLogger("uvicorn.error")
 WIDTH, HEIGHT = 1280, 720
@@ -21,6 +22,8 @@ class Runtime:
         self.quality = dict(quality)
         self.selected_extensions = list(selected_extensions or [])
         self.extension_status = {}
+        self.browser_settings = dict(browser_management.DEFAULT)
+        self.private_profile = None
         self.display = f":{number}"
         self.env = dict(os.environ, DISPLAY=self.display, HOME=str(directory))
         self.x = self.browser = self.wm = None
@@ -72,6 +75,9 @@ class Runtime:
         await self.stop_process(self.wm)
         await self.stop_process(self.x)
         self.browser = self.x = self.wm = None
+        if self.private_profile is not None:
+            await asyncio.to_thread(self.private_profile.cleanup)
+            self.private_profile = None
         self.frame = b""
         if self.sink_module is not None:
             try: await self.command("pactl", "unload-module", self.sink_module)
@@ -117,18 +123,29 @@ class Runtime:
         if self.sink_module is None:
             self.sink_module = (await self.command("pactl", "load-module", "module-null-sink", "sink_name="+self.sink, "rate=48000", "channels=2")).decode().strip()
         if self.browser is None or self.browser.returncode is not None:
-            profile = str(self.directory / "profile")
+            profile = str(browser_management.launch_profile(self))
             Path(profile).mkdir(exist_ok=True)
+            config=self.browser_settings
+            restore=config["restore_tabs"] and not config["private"]
+            homepage=config["homepage"]
             if self.kind == "firefox":
-                args = ["firefox-esr", "--no-remote", "--profile", profile, "https://example.com"]
+                browser_management.firefox_startup(profile,config)
+                args = ["firefox-esr", "--no-remote", "--profile", profile]
+                if config["private"]: args.extend(["--private-window",homepage])
+                elif not restore: args.append(homepage)
             else:
                 self.clear_chromium_locks(profile)
                 args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
-                        "--disable-gpu", "--ozone-platform=x11", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--no-default-browser-check", "--start-maximized", "--user-data-dir="+profile, "https://example.com"]
-            if self.selected_extensions or (self.directory/'fw-extensions').exists():
+                        "--disable-gpu", "--ozone-platform=x11", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--no-default-browser-check", "--start-maximized", "--user-data-dir="+profile]
+                if config["private"]: args.extend(["--incognito",homepage])
+                elif restore and (Path(profile)/"Default"/"Sessions").exists(): args.append("--restore-last-session")
+                else: args.append(homepage)
+            if config['private']:
+                self.extension_status={k:'Unavailable in isolated private profile' for k in self.selected_extensions}
+            elif self.selected_extensions or (self.directory/'fw-extensions').exists():
                 try:
                     extra,self.extension_status=await asyncio.to_thread(extensions.prepare,self.kind,self.directory,self.selected_extensions)
-                    args[-1:-1]=extra
+                    args[1:1]=extra
                 except Exception as exc:
                     self.extension_status={k:'Error: '+type(exc).__name__ for k in self.selected_extensions}
                     log.warning('Extension preparation failed: %s',type(exc).__name__)
