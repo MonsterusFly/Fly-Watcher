@@ -95,7 +95,7 @@ def render(n,secret):
     # Peer ACL retains the tested local server exception. No TCP relay, CLI or TLS listener.
     lines=["no-cli","no-tls","no-dtls","fingerprint","use-auth-secret","static-auth-secret="+secret,"realm=fly-watcher",
            "listening-ip="+n.local_ip,"relay-ip="+n.local_ip,"external-ip="+n.public_ip+"/"+n.local_ip,
-           "listening-port="+str(n.port),"min-port="+str(n.relay_min),"max-port="+str(n.relay_max),"no-tcp-relay","no-multicast-peers","user-quota=4","total-quota=32","max-bps=1000000","log-file=stdout","pidfile=/tmp/fw-runtime/turnserver.pid"]
+           "listening-port="+str(n.port),"min-port="+str(n.relay_min),"max-port="+str(n.relay_max),"no-tcp-relay","no-multicast-peers","user-quota=4","total-quota=32","max-bps=1000000","log-file=stdout","userdb=/var/lib/turn/turndb","relay-threads=2","pidfile=/tmp/fw-runtime/turnserver.pid"]
     # Preserve prior ACLs; local exception needed for direct server-side ICE.
     for ip in ("0.0.0.0-0.255.255.255","10.0.0.0-10.255.255.255","127.0.0.0-127.255.255.255","169.254.0.0-169.254.255.255","172.16.0.0-172.31.255.255","192.168.0.0-192.168.255.255","100.64.0.0-100.127.255.255","224.0.0.0-255.255.255.255"):
         lines.append("denied-peer-ip="+ip)
