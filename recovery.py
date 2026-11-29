@@ -71,6 +71,7 @@ def database_copy(source,target,room=None):
                 elif table=="branding_config": dst.execute("DELETE FROM branding_config WHERE scope!=?",(room,))
                 else: dst.execute("DELETE FROM "+q)
             dst.commit()
+            dst.execute("VACUUM")
         if dst.execute("PRAGMA quick_check").fetchone()[0]!="ok": raise ValueError("Database integrity check failed")
 
 def create(data,scope="server",room="",automatic=False,recovery=False):
@@ -196,7 +197,9 @@ def merge_room(current,source,rid):
 
 def apply_pending(data):
     root=vault(data); pending=root/"pending.json"
-    if not pending.exists(): return
+    if not pending.exists():
+        (root/"restore-journal.json").unlink(missing_ok=True)
+        return
     j=json.loads(pending.read_text())
     if not re.fullmatch(r"stage-[0-9a-f]{32}",j["stage"]): raise ValueError("Invalid restoration stage")
     stage=root/j["stage"]; old=root/("rollback-"+j["stage"])
@@ -216,16 +219,18 @@ def apply_pending(data):
         journal.unlink(); shutil.rmtree(old,ignore_errors=True)
     # Stage source is copied, never moved, so an interrupted restore is retryable.
     scope=j["scope"];rid=j["room"]
-    if scope=="server": names=list(ROOTS)
+    if scope=="server": names=["rooms.db-wal","rooms.db-shm","rooms.db-journal"]+list(ROOTS)
     else:
         if not ROOM.fullmatch(rid): raise ValueError("Invalid room")
         names=["profiles/"+rid]
         if scope=="room":
-            names+=["rooms.db","profile-backups/"+rid]
+            names+=["rooms.db-wal","rooms.db-shm","rooms.db-journal","rooms.db","profile-backups/"+rid]
             names+=["branding/"+p.name for p in files(stage/"branding")]
     if scope!="server":
         with sqlite3.connect(data/"rooms.db") as db:
             if scope=="profile" and not db.execute("SELECT 1 FROM rooms WHERE id=?",(rid,)).fetchone(): raise ValueError("Profile room does not exist")
+    if scope=="room":
+        with sqlite3.connect(data/"rooms.db") as db: db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     old.mkdir(mode=0o700,exist_ok=True)
     atomic(journal,{"paths":[[n,(data/n).exists()] for n in names]})
     try:
