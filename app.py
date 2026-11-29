@@ -6,6 +6,8 @@ from browser import Manager
 from streaming import ice_servers
 from hardware import detect
 import diagnostics
+import extensions
+import json
 import asyncio
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -13,13 +15,14 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.3", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.4", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS room_extensions(room TEXT PRIMARY KEY, selected TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS public_rooms(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS room_settings(room TEXT PRIMARY KEY, visibility TEXT NOT NULL DEFAULT 'listed', capacity INTEGER NOT NULL DEFAULT 8, archived INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS encoder_preferences(room TEXT PRIMARY KEY, encoder TEXT NOT NULL);
@@ -113,6 +116,7 @@ def occupants(rid):
     now=time.time()
     return [s for s in sessions.values() if s["room"]==rid and s["expires"]>now and s["seen"]>now-30]
 
+ExtensionKey = Literal['adblock','sponsorblock','darkreader']
 class Create(BaseModel):
     name: str = Field(min_length=1,max_length=80)
     browser: str
@@ -121,6 +125,7 @@ class Create(BaseModel):
     create_password: str = Field(max_length=128)
     visibility: Literal["listed","unlisted"] = "listed"
     capacity: int = Field(default=8,ge=1,le=8)
+    extensions: list[ExtensionKey] = Field(default_factory=lambda:["adblock"],max_length=3)
 class Join(BaseModel):
     username: str = Field(min_length=1,max_length=40)
     password: str = Field(default="",max_length=128)
@@ -165,6 +170,7 @@ async def create(body:Create,request:Request):
     rid=secrets.token_hex(8)
     db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",(rid,body.name,body.browser,digest(body.user_password),digest(body.admin_password)))
     db.execute("INSERT INTO room_settings VALUES(?,?,?,0)",(rid,body.visibility,body.capacity))
+    db.execute("INSERT INTO room_extensions VALUES(?,?)",(rid,json.dumps(list(dict.fromkeys(body.extensions)))))
     if not body.user_password: db.execute("INSERT INTO public_rooms VALUES(?)",(rid,))
     db.commit()
     return {"id":rid}
@@ -253,9 +259,13 @@ class BrowserInput(BaseModel):
 def allowed(s):
     c=state(s["room"])
     return c["owner"]==s["id"] or (c["shared"] and not c["locked"])
+def extension_selection(rid):
+    row=db.execute("SELECT selected FROM room_extensions WHERE room=?",(rid,)).fetchone()
+    return json.loads(row["selected"]) if row else []
+
 def runtime_for(s):
     r=room(s["room"])
-    try: return manager.get(r["id"],r["browser"],quality(r["id"]))
+    try: return manager.get(r["id"],r["browser"],quality(r["id"]),extension_selection(r["id"]))
     except RuntimeError as e: raise HTTPException(503,str(e))
 @app.post("/browser/quality")
 async def set_quality(body:Quality,x_session:str|None=Header(None)):
@@ -511,7 +521,7 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
     # Remove the room from service, but keep the profile directory on disk.
     # No filesystem removal is performed by the web application.
     with db:
-        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat"):
+        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions"):
             db.execute(f"DELETE FROM {table} WHERE room=?",(rid,))
         db.execute("DELETE FROM rooms WHERE id=?",(rid,))
     await disconnect_members(rid,lambda t,v:True)
@@ -522,3 +532,39 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
             manager.rooms.pop(rid,None)
     controls.pop(rid,None)
     return {"ok":True}
+
+class ExtensionSettings(BaseModel):
+    selected: list[ExtensionKey] = Field(max_length=3)
+
+@app.get("/room/extensions")
+async def get_extensions(x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    rid=s["room"]
+    r=room(rid)
+    selected=extension_selection(rid)
+    runtime=manager.rooms.get(rid)
+    prepared=dict(runtime.extension_status) if runtime else {}
+    report=await asyncio.to_thread(extensions.inspect,r["browser"],data/"profiles"/rid,selected,prepared)
+    return {"catalogue":extensions.catalogue(r["browser"]),"selected":selected,"status":report}
+
+@app.post("/room/extensions")
+async def set_extensions(body:ExtensionSettings,x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    rid=s["room"]
+    r=room(rid)
+    selected=list(dict.fromkeys(body.selected))
+    if any(k not in {e["key"] for e in extensions.catalogue(r["browser"])} for k in selected):
+        raise HTTPException(400,"Incompatible extension")
+    runtime=manager.rooms.get(rid)
+    if runtime:
+        async with runtime.lock:
+            authenticate(x_session)
+            await runtime.stop()
+            db.execute("INSERT OR REPLACE INTO room_extensions VALUES(?,?)",(rid,json.dumps(selected)))
+            db.commit()
+            runtime.selected_extensions=selected
+            runtime.extension_status={}
+    else:
+        db.execute("INSERT OR REPLACE INTO room_extensions VALUES(?,?)",(rid,json.dumps(selected)))
+        db.commit()
+    return {"ok":True,"selected":selected}
