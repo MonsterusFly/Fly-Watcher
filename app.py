@@ -9,6 +9,7 @@ import diagnostics
 import extensions
 import maintenance
 import administration
+import branding
 import browser_management
 import json
 import asyncio
@@ -18,13 +19,15 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.7", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.8", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS branding_config(scope TEXT PRIMARY KEY, config TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS theme_library(id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS server_limits(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS stopped_rooms(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS browser_settings(room TEXT PRIMARY KEY, config TEXT NOT NULL);
@@ -57,7 +60,7 @@ async def security(request: Request, call_next):
             size=int(request.headers.get("content-length","0"))
         except ValueError:
             return Response(status_code=400)
-        if size>131072:
+        if size>(branding.MAX_UPLOAD if request.url.path=="/administration/branding/upload" else 131072):
             return Response(status_code=413)
     response=await call_next(request)
     response.headers["X-Content-Type-Options"]="nosniff"
@@ -173,7 +176,7 @@ def directory(all_rooms):
     for r in db.execute("SELECT id,name,browser FROM rooms"):
         q=settings(r["id"])
         if q["archived"] or (not all_rooms and q["visibility"]!="listed"): continue
-        result.append({"id":r["id"],"name":r["name"],"browser":r["browser"],"occupancy":len(occupants(r["id"])),"capacity":q["capacity"],"visibility":q["visibility"],"password_required":db.execute("SELECT 1 FROM public_rooms WHERE room=?",(r["id"],)).fetchone() is None})
+        result.append({"id":r["id"],"name":r["name"],"browser":r["browser"],"occupancy":len(occupants(r["id"])),"capacity":q["capacity"],"visibility":q["visibility"],"password_required":db.execute("SELECT 1 FROM public_rooms WHERE room=?",(r["id"],)).fetchone() is None,"thumbnail":public_assets(r["id"]).get(r["id"]+"-thumbnail") })
     return result
 
 class SuperDirectory(BaseModel):
@@ -1021,4 +1024,152 @@ async def dashboard_preferences_save(body:DashboardPreferences,x_admin:str|None=
         db.execute("INSERT OR REPLACE INTO server_appearance VALUES(1,?)",(body.appearance.model_dump_json(),))
         db.execute("INSERT OR REPLACE INTO extension_defaults VALUES(1,?)",(json.dumps(list(dict.fromkeys(body.extensions))),))
     administration.event("Server appearance and extension defaults updated")
+    return {"ok":True}
+
+class BackgroundStyle(BaseModel):
+    mode: Literal["solid","image","gradient","dots","grid"]="solid"
+    opacity: int=Field(default=35,ge=0,le=100)
+    blur: int=Field(default=0,ge=0,le=30)
+    position: Literal["center","top","bottom","left","right"]="center"
+    scale: Literal["cover","contain","repeat"]="cover"
+    color_a: str=Field(default="#0b0e14",pattern=r"^#[0-9a-fA-F]{6}$")
+    color_b: str=Field(default="#7967ed",pattern=r"^#[0-9a-fA-F]{6}$")
+    angle: int=Field(default=135,ge=0,le=360)
+
+class BrandingConfig(BaseModel):
+    background: BackgroundStyle=Field(default_factory=BackgroundStyle)
+    login: BackgroundStyle=Field(default_factory=BackgroundStyle)
+    welcome: str=Field(default="",max_length=500)
+    login_title: str=Field(default="Server administrator login",max_length=100)
+    join_title: str=Field(default="Join a room",max_length=100)
+
+class BrandingEdit(BaseModel):
+    room: str=Field(default="",max_length=16)
+    config: BrandingConfig
+
+class ThemeEdit(BaseModel):
+    id: str=Field(default="",max_length=32)
+    name: str=Field(min_length=1,max_length=60)
+    preferences: AppearancePreferences
+
+class ThemeDelete(BaseModel):
+    id: str=Field(pattern=r"^[a-f0-9]{16}$")
+
+class AssetDelete(BaseModel):
+    slot: Literal["logo","favicon","lobby","login","background","thumbnail"]
+    room: str=Field(default="",max_length=16)
+
+branding_root=data/"branding"
+branding_lock=asyncio.Lock()
+
+def branding_config(scope):
+    row=db.execute("SELECT config FROM branding_config WHERE scope=?",(scope,)).fetchone()
+    return BrandingConfig.model_validate_json(row["config"]).model_dump() if row else BrandingConfig().model_dump()
+
+def branding_scope(rid):
+    if rid:
+        if not re.fullmatch(r"[a-f0-9]{16}",rid): raise HTTPException(400,"Invalid room ID")
+        room(rid)
+    return rid or "server"
+
+def branding_key(slot,rid):
+    branding_scope(rid)
+    try: return branding.asset_key(slot,rid)
+    except ValueError as e: raise HTTPException(400,str(e))
+
+def public_assets(scope):
+    inv=branding.inventory(branding_root)
+    keys=("logo","favicon","lobby","login") if scope=="server" else (scope+"-background",scope+"-thumbnail")
+    return {key:inv[key] for key in keys if key in inv}
+
+@app.get("/branding.js")
+async def branding_script():
+    return FileResponse(Path(__file__).with_name("branding.js"),media_type="application/javascript")
+
+@app.get("/branding")
+async def public_branding():
+    return {"config":branding_config("server"),"assets":public_assets("server"),
+            "themes":[{"id":r["id"],"name":r["name"],"preferences":json.loads(r["config"])} for r in db.execute("SELECT * FROM theme_library ORDER BY name COLLATE NOCASE")]}
+
+@app.get("/branding/room")
+async def room_branding(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    return {"config":branding_config(s["room"]),"assets":public_assets(s["room"]),"room":s["room"]}
+
+@app.get("/branding/assets/{key}")
+async def branding_asset(key:str,x_session:str|None=Header(None),x_admin:str|None=Header(None)):
+    if key not in ("logo","favicon","lobby","login"):
+        m=re.fullmatch(r"([a-f0-9]{16})-(background|thumbnail)",key)
+        if not m: raise HTTPException(404,"Asset not found")
+        rid,slot=m.groups()
+        r=room(rid);q=settings(rid)
+        # Listed thumbnails may be shown in the public directory. Other room art is authenticated.
+        if not (slot=="thumbnail" and q["visibility"]=="listed" and not q["archived"]):
+            if x_admin: dashboard_auth(x_admin)
+            else:
+                s=authenticate(x_session)
+                if s["room"]!=rid: raise HTTPException(403,"Room access required")
+    path=branding_root/(key+".webp")
+    if not path.is_file() or path.is_symlink(): raise HTTPException(404,"Asset not found")
+    return FileResponse(path,media_type="image/webp")
+
+@app.get("/administration/branding")
+async def dashboard_branding(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    return {**await public_branding(),"inventory":branding.inventory(branding_root),
+            "rooms":[{"id":r["id"],"name":r["name"],"config":branding_config(r["id"])} for r in db.execute("SELECT id,name FROM rooms ORDER BY name")],
+            "storage_bytes":branding.usage(branding_root),"storage_limit":branding.MAX_STORAGE}
+
+@app.post("/administration/branding/config")
+async def dashboard_branding_config(body:BrandingEdit,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    scope=branding_scope(body.room)
+    with db: db.execute("INSERT OR REPLACE INTO branding_config VALUES(?,?)",(scope,body.config.model_dump_json()))
+    administration.event("Branding configuration updated")
+    return {"ok":True}
+
+@app.post("/administration/branding/upload")
+async def dashboard_branding_upload(request:Request,slot:str,room_id:str="",x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    key=branding_key(slot,room_id)
+    async with branding_lock:
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>branding.MAX_UPLOAD: raise HTTPException(413,"Image exceeds 4 MiB")
+            raw.extend(chunk)
+        try:
+            payload=await asyncio.to_thread(branding.encode_image,bytes(raw),slot)
+            dashboard_auth(x_admin)
+            branding_key(slot,room_id)
+            await asyncio.to_thread(branding.store,branding_root,key,payload)
+        except ValueError as e: raise HTTPException(400,str(e))
+    administration.event("Branding image uploaded")
+    return {"ok":True,"key":key}
+
+@app.post("/administration/branding/remove")
+async def dashboard_branding_remove(body:AssetDelete,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    key=branding_key(body.slot,body.room)
+    async with branding_lock:
+        (branding_root/(key+".webp")).unlink(missing_ok=True)
+    administration.event("Branding image removed")
+    return {"ok":True}
+
+@app.post("/administration/branding/theme")
+async def dashboard_theme_save(body:ThemeEdit,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if not body.name.strip(): raise HTTPException(400,"Theme name required")
+    if body.id:
+        if not db.execute("SELECT 1 FROM theme_library WHERE id=?",(body.id,)).fetchone(): raise HTTPException(404,"Theme not found")
+        with db: db.execute("UPDATE theme_library SET name=?,config=? WHERE id=?",(body.name.strip(),body.preferences.model_dump_json(),body.id))
+    else:
+        if db.execute("SELECT COUNT(*) FROM theme_library").fetchone()[0]>=50: raise HTTPException(409,"Maximum 50 server themes")
+        with db: db.execute("INSERT INTO theme_library VALUES(?,?,?)",(secrets.token_hex(8),body.name.strip(),body.preferences.model_dump_json()))
+    administration.event("Server theme saved")
+    return {"ok":True}
+
+@app.post("/administration/branding/theme/delete")
+async def dashboard_theme_delete(body:ThemeDelete,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    with db: db.execute("DELETE FROM theme_library WHERE id=?",(body.id,))
     return {"ok":True}
