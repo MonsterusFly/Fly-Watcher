@@ -1173,3 +1173,27 @@ async def dashboard_theme_delete(body:ThemeDelete,x_admin:str|None=Header(None))
     dashboard_auth(x_admin)
     with db: db.execute("DELETE FROM theme_library WHERE id=?",(body.id,))
     return {"ok":True}
+
+class DashboardJoin(BaseModel):
+    room: str = Field(pattern=r"^[a-f0-9]{16}$")
+    username: str = Field(min_length=1,max_length=40)
+
+@app.post("/administration/join")
+async def dashboard_join(body:DashboardJoin,request:Request,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    rate(request)
+    rid=body.room
+    room(rid)
+    username=body.username.strip()
+    if not username: raise HTTPException(400,"Enter a username")
+    if settings(rid)["archived"] or room_stopped(rid): raise HTTPException(409,"Room unavailable")
+    runtime=manager.rooms.get(rid)
+    if not runtime or not runtime.browser or runtime.browser.returncode is not None:
+        raise HTTPException(409,"Start this room before joining")
+    if maintenance.jobs.get(rid,{}).get("running"): raise HTTPException(409,"Room maintenance running")
+    if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
+    token=secrets.token_urlsafe(32)
+    sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":username,"admin":True,"super_admin":True,
+                     "expires":admin_sessions[x_admin],"seen":time.time()}
+    administration.event("Super administrator joined a room")
+    return {"token":token}
