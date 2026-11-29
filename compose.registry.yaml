@@ -1,6 +1,6 @@
 services:
   fly-watcher:
-    image: ghcr.io/monsterusfly/fly-watcher:0.1.0-dev.6.1
+    image: ghcr.io/monsterusfly/fly-watcher:unraid
     network_mode: host
     volumes:
       - watcher-data:/data
