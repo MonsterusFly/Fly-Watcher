@@ -1,7 +1,7 @@
 name: Build and publish Fly Watcher
 on:
   push:
-    branches: [dev.6.1]
+    branches: [dev.6.1.1]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,13 +11,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   publish:
+    if: github.ref == 'refs/heads/dev.6.1.1'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Build candidate
-        run: docker buildx build --platform linux/amd64 --load -t fly-watcher:test .
+        run: docker buildx build --platform linux/amd64 --build-arg FW_BUILD_SHA="$GITHUB_SHA" --load -t fly-watcher:test .
       - name: Smoke test
         shell: bash
         run: |
@@ -30,6 +31,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18790/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ok"'
           curl -fsS http://127.0.0.1:18790/setup/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["required"] is True'
+          curl -fsS http://127.0.0.1:18790/version | python3 -c 'import json,sys,os; assert json.load(sys.stdin)["revision"]==os.environ["GITHUB_SHA"]'
           docker exec fw-smoke pactl info
           docker exec fw-smoke sh -ec 'm=$(pactl load-module module-null-sink sink_name=fw_smoke rate=48000 channels=2); pactl list short sinks | grep fw_smoke; pactl unload-module "$m"'
           docker exec fw-smoke test -s /data/setup-code
@@ -48,4 +50,6 @@ jobs:
           docker tag fly-watcher:test "$image:sha-$GITHUB_SHA"
           docker push "$image:$version"
           docker push "$image:sha-$GITHUB_SHA"
+          docker tag fly-watcher:test "$image:unraid"
+          docker push "$image:unraid"
           echo "Published $image:$version and $image:sha-$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
