@@ -9,6 +9,7 @@ import diagnostics
 import extensions
 import maintenance
 import administration
+import recovery
 import deployment
 import branding
 import browser_management
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.6.1.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.6.2", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -61,7 +62,7 @@ async def security(request: Request, call_next):
             size=int(request.headers.get("content-length","0"))
         except ValueError:
             return Response(status_code=400)
-        if size>(branding.MAX_UPLOAD if request.url.path=="/administration/branding/upload" else 131072):
+        if size>(recovery.MAX_BYTES if request.url.path=="/administration/recovery/import" else branding.MAX_UPLOAD if request.url.path=="/administration/branding/upload" else 131072):
             return Response(status_code=413)
     response=await call_next(request)
     response.headers["X-Content-Type-Options"]="nosniff"
@@ -75,13 +76,14 @@ async def security(request: Request, call_next):
 @app.on_event("startup")
 async def startup():
     deployment.initialize(digest)
+    app.state.backup_scheduler=asyncio.create_task(backup_schedule())
     server_limits()
     app.state.turn_supervisor=asyncio.create_task(deployment.supervise())
     await asyncio.to_thread(detect)
     async def reaper():
         while True:
             await asyncio.sleep(30)
-            await manager.cleanup()
+            if not backup_busy: await manager.cleanup()
             now=time.time()
             for token,s in list(sessions.items()):
                 if s['expires']<=now: sessions.pop(token,None)
@@ -96,6 +98,8 @@ async def startup():
     app.state.extension_checks=asyncio.create_task(check_updates())
 @app.on_event("shutdown")
 async def shutdown():
+    app.state.backup_scheduler.cancel()
+    await asyncio.gather(app.state.backup_scheduler,return_exceptions=True)
     app.state.turn_supervisor.cancel()
     await asyncio.gather(app.state.turn_supervisor,return_exceptions=True)
     await deployment.shutdown()
@@ -440,6 +444,7 @@ async def input_ws(ws:WebSocket):
         await ws.send_json({"ready":True})
         while True:
             raw=await ws.receive_text()
+            if backup_busy: break
             if len(raw)>4096: break
             try:
                 s=authenticate(token)
@@ -447,6 +452,7 @@ async def input_ws(ws:WebSocket):
                 if not allowed(s): raise HTTPException(403,"Browser control denied")
                 runtime=runtime_for(s)
                 async with runtime.lock:
+                    if backup_busy: break
                     if not allowed(authenticate(token)): raise HTTPException(403,"Browser control denied")
                     await runtime.ensure()
                     if not allowed(authenticate(token)): raise HTTPException(403,"Browser control denied")
@@ -1283,3 +1289,151 @@ async def deployment_service(body:ServiceAction,x_admin:str|None=Header(None)):
 @app.get("/version")
 async def build_version():
     return {"version":app.version,"revision":os.getenv("FW_BUILD_SHA","local"),"channel":"unraid"}
+
+
+# Serialize recovery operations and quiesce live browser processes before copying.
+backup_busy=False
+backup_lock=asyncio.Lock()
+active_requests=0
+backup_error=""
+@app.middleware("http")
+async def recovery_gate(request,call_next):
+    global active_requests
+    path=request.url.path
+    if path.startswith("/administration/recovery") or path in ("/health","/version"):
+        return await call_next(request)
+    if backup_busy:
+        return Response("Backup maintenance in progress",status_code=503,headers={"Retry-After":"5"})
+    active_requests+=1
+    try: return await call_next(request)
+    finally: active_requests-=1
+
+async def backup_operation(fn,*args):
+    global backup_busy
+    if backup_lock.locked(): raise HTTPException(409,"Another recovery operation is running")
+    async with backup_lock:
+        backup_busy=True
+        try:
+            for _ in range(300):
+                if not active_requests: break
+                await asyncio.sleep(.1)
+            else: raise ValueError("Active requests did not finish; retry")
+            for r in list(manager.rooms.values()):
+                async with r.lock: await r.stop()
+            manager.rooms.clear()
+            db.commit()
+            # Shield the worker: cancellation must not release the maintenance gate early.
+            task=asyncio.create_task(asyncio.to_thread(fn,*args))
+            try: return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        except Exception as e:
+            raise HTTPException(409,str(e)[:200])
+        finally: backup_busy=False
+
+async def backup_schedule():
+    global backup_error
+    while True:
+        await asyncio.sleep(60)
+        try:
+            c=recovery.config(data)
+            if c["hours"] and time.time()-c["last"]>=c["hours"]*3600 and not (recovery.vault(data)/"pending.json").exists():
+                await backup_operation(recovery.create,data,"server","",True)
+                c["last"]=int(time.time())
+                recovery.atomic(recovery.vault(data)/"schedule.json",c)
+                recovery.prune(data,c["keep"])
+                backup_error=""
+        except Exception as e: backup_error=str(e)[:200]
+        
+class BackupCreate(BaseModel):
+    scope: Literal["server","room","profile"]="server"
+    room: str=Field(default="",max_length=16)
+class BackupSchedule(BaseModel):
+    hours: int=Field(ge=0,le=720)
+    keep: int=Field(ge=1,le=30)
+class BackupChoice(BaseModel):
+    id: str=Field(pattern=r"^[a-f0-9]{32}$")
+    confirm: str=Field(default="",max_length=30)
+
+@app.get("/administration/recovery")
+async def recovery_state(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    root=recovery.vault(data)
+    rows=await asyncio.to_thread(recovery.listing,data)
+    return {"backups":rows,"schedule":recovery.config(data),"bytes":sum(r["bytes"] for r in rows),"free":recovery.shutil.disk_usage(root).free,"busy":backup_busy,"error":backup_error,"pending":(root/"pending.json").exists(),"rooms":[dict(r) for r in db.execute("SELECT id,name FROM rooms")],"last_restore":json.loads((root/"last-restore.json").read_text()) if (root/"last-restore.json").exists() else None}
+@app.post("/administration/recovery/create")
+async def recovery_create(body:BackupCreate,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if body.scope!="server": room(body.room)
+    if (recovery.vault(data)/"pending.json").exists(): raise HTTPException(409,"Restart or cancel pending restore first")
+    m=await backup_operation(recovery.create,data,body.scope,body.room)
+    administration.event("Recovery archive created")
+    return {"id":m["id"]}
+@app.post("/administration/recovery/schedule")
+async def recovery_schedule(body:BackupSchedule,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if backup_busy: raise HTTPException(409,"Backup running")
+    return recovery.save_config(data,body.hours,body.keep)
+@app.get("/administration/recovery/download/{key}")
+async def recovery_download(key:str,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    try: p=recovery.path_for(data,key)
+    except ValueError as e: raise HTTPException(404,str(e))
+    return FileResponse(p,media_type="application/zip",filename="fly-watcher-"+key+".zip")
+@app.post("/administration/recovery/verify")
+async def recovery_verify(body:BackupChoice,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    try:
+        m=await asyncio.to_thread(recovery.verify,recovery.path_for(data,body.id))
+        return {k:m[k] for k in ("id","scope","room","created")}
+    except Exception as e: raise HTTPException(400,str(e)[:200])
+@app.post("/administration/recovery/delete")
+async def recovery_delete(body:BackupChoice,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if backup_busy or body.confirm!="DELETE": raise HTTPException(409,"Confirmation or idle server required")
+    try: recovery.path_for(data,body.id).unlink()
+    except ValueError as e: raise HTTPException(404,str(e))
+    return {"ok":True}
+@app.post("/administration/recovery/restore")
+async def recovery_restore(body:BackupChoice,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if body.confirm!="RESTORE": raise HTTPException(400,"Type RESTORE to confirm")
+    def prepare():
+        recovery.verify(recovery.path_for(data,body.id))
+        snapshot=recovery.create(data,recovery=True)
+        recovery.stage_restore(data,body.id)
+        return {"snapshot":snapshot["id"],"restart_required":True}
+    result=await backup_operation(prepare)
+    administration.event("Recovery staged; container restart required")
+    return result
+@app.post("/administration/recovery/cancel")
+async def recovery_cancel(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if backup_busy: raise HTTPException(409,"Backup running")
+    root=recovery.vault(data); p=root/"pending.json"
+    if p.exists():
+        j=json.loads(p.read_text())
+        if re.fullmatch(r"stage-[0-9a-f]{32}",j["stage"]):
+            recovery.shutil.rmtree(root/j["stage"],ignore_errors=True)
+        p.unlink()
+    return {"ok":True}
+@app.post("/administration/recovery/import")
+async def recovery_import(request:Request,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if backup_lock.locked(): raise HTTPException(409,"Backup running")
+    async with backup_lock:
+        root=recovery.vault(data)
+        key=secrets.token_hex(16); tmp=root/(key+".upload")
+        try:
+            size=0
+            with os.fdopen(os.open(tmp,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),"wb") as out:
+                async for chunk in request.stream():
+                    size+=len(chunk)
+                    if size>recovery.MAX_BYTES or recovery.shutil.disk_usage(root).free<64*1024**2: raise ValueError("Upload exceeds limits or free space")
+                    out.write(chunk)
+            m=await asyncio.to_thread(recovery.verify,tmp)
+            os.replace(tmp,root/(key+".zip"))
+            return {"id":key,"scope":m["scope"]}
+        except Exception as e: raise HTTPException(400,str(e)[:200])
+        finally: tmp.unlink(missing_ok=True)
