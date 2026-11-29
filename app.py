@@ -8,6 +8,7 @@ from hardware import detect
 import diagnostics
 import extensions
 import maintenance
+import browser_management
 import json
 import asyncio
 from pydantic import BaseModel, Field
@@ -16,13 +17,15 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.5", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.3", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS browser_settings(room TEXT PRIMARY KEY, config TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS browser_bookmarks(room TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(room,id));
 CREATE TABLE IF NOT EXISTS server_appearance(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS extension_defaults(id INTEGER PRIMARY KEY, selected TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS extension_safe_mode(room TEXT PRIMARY KEY);
@@ -298,7 +301,10 @@ def extension_selection(rid):
 
 def runtime_for(s):
     r=room(s["room"])
-    try: return manager.get(r["id"],r["browser"],quality(r["id"]),effective_extensions(r["id"]))
+    try:
+        runtime=manager.get(r["id"],r["browser"],quality(r["id"]),effective_extensions(r["id"]))
+        runtime.browser_settings=browser_config(r["id"])
+        return runtime
     except RuntimeError as e: raise HTTPException(503,str(e))
 @app.post("/browser/quality")
 async def set_quality(body:Quality,x_session:str|None=Header(None)):
@@ -573,7 +579,7 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
     # Remove the room from service, but keep the profile directory on disk.
     # No filesystem removal is performed by the web application.
     with db:
-        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions","extension_safe_mode"):
+        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions","extension_safe_mode","browser_settings","browser_bookmarks"):
             db.execute(f"DELETE FROM {table} WHERE room=?",(rid,))
         db.execute("DELETE FROM rooms WHERE id=?",(rid,))
     await disconnect_members(rid,lambda t,v:True)
@@ -735,3 +741,90 @@ async def save_appearance(body:ServerAppearanceEdit,request:Request):
     db.execute("INSERT OR REPLACE INTO server_appearance VALUES(1,?)",(config.model_dump_json(),))
     db.commit()
     return config.model_dump()
+
+def browser_config(rid):
+    row=db.execute("SELECT config FROM browser_settings WHERE room=?",(rid,)).fetchone()
+    return {**browser_management.DEFAULT,**json.loads(row["config"])} if row else dict(browser_management.DEFAULT)
+
+class BrowserSettings(BaseModel):
+    homepage: str = Field(default="https://example.com",max_length=2048)
+    restore_tabs: bool = False
+    private: bool = False
+
+class BrowserAction(BaseModel):
+    action: Literal["new","close","next","previous","switch","reopen","duplicate","zoom_in","zoom_out","zoom_reset","home","open","history","clear_data","read_address"]
+    url: str = Field(default="",max_length=2048)
+    tab: int = Field(default=1,ge=1,le=9)
+
+class BookmarkEdit(BaseModel):
+    action: Literal["save","delete"]
+    id: str = Field(default="",max_length=32)
+    name: str = Field(default="",max_length=80)
+    url: str = Field(default="",max_length=2048)
+
+@app.get("/browser/management")
+async def browser_management_state(x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    rid=s["room"]
+    runtime=manager.rooms.get(rid)
+    title=""
+    if runtime and not runtime.lock.locked():
+        async with runtime.lock:
+            title=await browser_management.title(runtime)
+    return {"settings":browser_config(rid),"title":title,"bookmarks":[dict(r) for r in db.execute("SELECT id,name,url FROM browser_bookmarks WHERE room=? ORDER BY name COLLATE NOCASE,id",(rid,)).fetchall()]}
+
+@app.post("/browser/management/settings")
+async def browser_management_settings(body:BrowserSettings,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if not s["admin"]: raise HTTPException(403,"Admin required")
+    try: browser_management.validate_url(body.homepage)
+    except ValueError as e: raise HTTPException(400,str(e))
+    if body.private and body.restore_tabs: raise HTTPException(400,"Private rooms cannot restore tabs")
+    runtime=runtime_for(s)
+    new=body.model_dump()
+    async with runtime.lock:
+        s=authenticate(x_session)
+        if not s["admin"]: raise HTTPException(403,"Admin required")
+        if new!=runtime.browser_settings:
+            await runtime.stop()
+            db.execute("INSERT OR REPLACE INTO browser_settings VALUES(?,?)",(s["room"],json.dumps(new)))
+            db.commit()
+            runtime.browser_settings=new
+    return {"settings":new}
+
+@app.post("/browser/management/action")
+async def browser_management_action(body:BrowserAction,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    def check(s):
+        if not allowed(s): raise HTTPException(403,"Take control first")
+        if body.action in ("history","clear_data") and not s["admin"]: raise HTTPException(403,"Admin required")
+    check(s)
+    runtime=runtime_for(s)
+    try:
+        async with runtime.lock:
+            check(authenticate(x_session))
+            await runtime.ensure()
+            check(authenticate(x_session))
+            return await browser_management.action(runtime,body.action,body.url,body.tab)
+    except ValueError as e: raise HTTPException(400,str(e))
+    except RuntimeError as e: raise HTTPException(503,str(e))
+
+@app.post("/browser/management/bookmarks")
+async def browser_bookmark(body:BookmarkEdit,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if not s["admin"]: raise HTTPException(403,"Admin required")
+    rid=s["room"]
+    if body.action=="delete":
+        db.execute("DELETE FROM browser_bookmarks WHERE room=? AND id=?",(rid,body.id))
+    else:
+        try: browser_management.validate_url(body.url)
+        except ValueError as e: raise HTTPException(400,str(e))
+        if not body.name.strip(): raise HTTPException(400,"Bookmark name required")
+        if body.id:
+            if not db.execute("SELECT 1 FROM browser_bookmarks WHERE room=? AND id=?",(rid,body.id)).fetchone(): raise HTTPException(404,"Bookmark not found")
+            db.execute("UPDATE browser_bookmarks SET name=?,url=? WHERE room=? AND id=?",(body.name.strip(),body.url,rid,body.id))
+        else:
+            if db.execute("SELECT COUNT(*) FROM browser_bookmarks WHERE room=?",(rid,)).fetchone()[0]>=100: raise HTTPException(409,"Maximum 100 bookmarks per room")
+            db.execute("INSERT INTO browser_bookmarks VALUES(?,?,?,?)",(rid,secrets.token_hex(8),body.name.strip(),body.url))
+    db.commit()
+    return {"ok":True}
