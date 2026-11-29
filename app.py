@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.2", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.3", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -157,9 +157,8 @@ async def super_directory(body:SuperDirectory,request:Request):
 @app.post("/rooms")
 async def create(body:Create,request:Request):
     rate(request)
-    expected=os.getenv("CREATE_PASSWORD","")
-    if not expected or not hmac.compare_digest(expected.encode(),body.create_password.encode()):
-        raise HTTPException(403,"Invalid creation password")
+    if not super_password(body.create_password):
+        raise HTTPException(403,"Server administrator password required")
     if not body.admin_password: raise HTTPException(400,"Administrator password is required")
     if body.browser not in ("firefox","chromium") or body.user_password==body.admin_password:
         raise HTTPException(400,"Choose a browser and distinct passwords")
@@ -494,7 +493,7 @@ class RestoreRoom(BaseModel):
 async def restore_room(body:RestoreRoom,request:Request):
     rate(request)
     r=room(body.room_id)
-    if not (matches(body.admin_password,r["admin_hash"]) or super_password(body.admin_password)): raise HTTPException(403,"Invalid administrator password")
+    if not super_password(body.admin_password): raise HTTPException(403,"Server administrator password required")
     db.execute("UPDATE room_settings SET archived=0 WHERE room=?",(body.room_id,))
     db.commit()
     return {"ok":True}
