@@ -1373,7 +1373,7 @@ async def recovery_create(body:BackupCreate,x_admin:str|None=Header(None)):
 @app.post("/administration/recovery/schedule")
 async def recovery_schedule(body:BackupSchedule,x_admin:str|None=Header(None)):
     dashboard_auth(x_admin)
-    if backup_busy: raise HTTPException(409,"Backup running")
+    if backup_lock.locked(): raise HTTPException(409,"Backup running")
     return recovery.save_config(data,body.hours,body.keep)
 @app.get("/administration/recovery/download/{key}")
 async def recovery_download(key:str,x_admin:str|None=Header(None)):
@@ -1391,7 +1391,7 @@ async def recovery_verify(body:BackupChoice,x_admin:str|None=Header(None)):
 @app.post("/administration/recovery/delete")
 async def recovery_delete(body:BackupChoice,x_admin:str|None=Header(None)):
     dashboard_auth(x_admin)
-    if backup_busy or body.confirm!="DELETE": raise HTTPException(409,"Confirmation or idle server required")
+    if backup_lock.locked() or body.confirm!="DELETE": raise HTTPException(409,"Confirmation or idle server required")
     try: recovery.path_for(data,body.id).unlink()
     except ValueError as e: raise HTTPException(404,str(e))
     return {"ok":True}
