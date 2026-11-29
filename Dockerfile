@@ -14,5 +14,5 @@ RUN python -m py_compile deployment.py branding.py administration.py browser_man
 USER watcher
 ENV PYTHONFAULTHANDLER=1 DATA_DIR=/data XDG_RUNTIME_DIR=/tmp/fw-runtime PULSE_SERVER=unix:/tmp/fw-runtime/pulse/native
 EXPOSE 8790 3478/tcp 3478/udp
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/health',timeout=3)" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD pactl info >/dev/null 2>&1 && python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/health',timeout=3)" || exit 1
 CMD ["dbus-run-session","--","sh","/app/start.sh"]
