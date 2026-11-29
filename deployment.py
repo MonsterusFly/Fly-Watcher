@@ -135,7 +135,7 @@ async def supervise():
     global next_start
     while True:
         async with lock:
-            if network().enabled and not stopping and (process is None or process.returncode is not None) and time.monotonic()>=next_start:
+            if not setup_required() and network().enabled and not stopping and (process is None or process.returncode is not None) and time.monotonic()>=next_start:
                 status["restarts"]+=1
                 await start()
         await asyncio.sleep(3)
