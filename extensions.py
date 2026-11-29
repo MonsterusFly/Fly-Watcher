@@ -20,7 +20,6 @@ from cryptography.exceptions import InvalidSignature
 
 CATALOG = {
     "adblock": {"firefox": ("uBlock Origin","ublock-origin","uBlock0@raymondhill.net"), "chromium": ("uBlock Origin Lite","ddkjiahejlhfcafbddmgiahcphecmpfh")},
-    "sponsorblock": {"firefox": ("SponsorBlock","sponsorblock","sponsorBlocker@ajay.app"), "chromium": ("SponsorBlock","mnjggcdmjocbbbhaepdhchncahnbgone")},
     "darkreader": {"firefox": ("Dark Reader","darkreader","addon@darkreader.org"), "chromium": ("Dark Reader","eimadpbcbfnmbkopoojfekhnkhdbieeh")},
 }
 LIMIT=64*1024*1024
@@ -161,6 +160,13 @@ def prepare(kind, directory, selected):
     if not isinstance(owned,list): owned=[]
     if kind=="firefox":
         ext=profile/"extensions";ext.mkdir(exist_ok=True)
+        # Retire the known managed SponsorBlock XPI, retaining a rollback copy.
+        retired="sponsorBlocker@ajay.app"
+        if retired in owned:
+            dest=ext/(retired+".xpi")
+            if dest.exists(): os.replace(dest,managed/(retired+".xpi"))
+            owned.remove(retired)
+            write_atomic(owned_path,json.dumps(owned).encode())
         for k,specs in CATALOG.items():
             spec=specs[kind];eid=spec[2];dest=ext/(eid+".xpi")
             if k not in selected and eid in owned:
