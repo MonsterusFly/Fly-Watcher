@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import statistics
 
-VERSION = "0.1.0-dev.6.0"
+VERSION = "0.1.0-dev.6.1"
 history = deque(maxlen=60)
 latest = {}
 previous = None
