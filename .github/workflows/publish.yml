@@ -1,7 +1,7 @@
 name: Build and publish Fly Watcher
 on:
   push:
-    branches: [dev.6.2]
+    branches: [release/ca-prep]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   publish:
-    if: github.ref == 'refs/heads/dev.6.2'
+    if: github.ref == 'refs/heads/release/ca-prep'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -79,8 +79,8 @@ jobs:
             .config.Entrypoint == $local[0][0].Config.Entrypoint and
             .config.WorkingDir == $local[0][0].Config.WorkingDir
           ' "$RUNNER_TEMP/fw-config.json" >/dev/null
-          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:$version"
-          test "$(verify "$version")" = "$candidate"
-          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:unraid"
-          test "$(verify unraid)" = "$candidate"
-          echo "Published verified Docker Schema 2 manifests for $image:$version, :sha-$GITHUB_SHA and :unraid" >> "$GITHUB_STEP_SUMMARY"
+          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:rc-$GITHUB_SHA"
+          test "$(verify "rc-$GITHUB_SHA")" = "$candidate"
+          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:rc"
+          test "$(verify rc)" = "$candidate"
+          echo "Published verified Docker Schema 2 manifests for $image:rc-$GITHUB_SHA, :sha-$GITHUB_SHA and :rc" >> "$GITHUB_STEP_SUMMARY"
