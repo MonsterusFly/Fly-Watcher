@@ -1,0 +1,15 @@
+services:
+  fly-watcher:
+    image: ghcr.io/monsterusfly/fly-watcher:0.1.0-dev.6.1
+    network_mode: host
+    volumes:
+      - watcher-data:/data
+    shm_size: 1gb
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  watcher-data:
