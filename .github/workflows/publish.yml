@@ -30,6 +30,8 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18790/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ok"'
           curl -fsS http://127.0.0.1:18790/setup/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["required"] is True'
+          docker exec fw-smoke pactl info
+          docker exec fw-smoke sh -ec 'm=$(pactl load-module module-null-sink sink_name=fw_smoke rate=48000 channels=2); pactl list short sinks | grep fw_smoke; pactl unload-module "$m"'
           docker exec fw-smoke test -s /data/setup-code
           docker exec fw-smoke turnserver --version
           curl -fsS http://127.0.0.1:18790/administration >/dev/null
