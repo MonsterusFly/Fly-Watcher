@@ -1,5 +1,5 @@
 """Disposable CI container only. No production data or credentials."""
-import json, os, sys, urllib.request
+import json, os, sys, urllib.request, time
 BASE="http://127.0.0.1:18791"
 PASSWORD="ci-only-password-12345"
 def call(path, body=None, token=None, raw=False):
@@ -22,13 +22,21 @@ if sys.argv[1]=="create":
     call("/administration/action",{"action":"edit","room":rid,"name":"Changed after backup"},token)
     result=call("/administration/recovery/restore",{"id":key,"confirm":"RESTORE"},token)
     assert result["restart_required"]
-    assert any(r["recovery"] for r in call("/administration/recovery",token=token)["backups"])
+    assert result["auto_restart"]
+    for _ in range(180):
+        time.sleep(1)
+        try:
+            if call("/health")["boot_id"] != result["boot_id"]: break
+        except OSError: pass
+    else: raise AssertionError("Automatic restart not detected")
 elif sys.argv[1]=="verify":
     assert not call("/setup/status")["required"]
     token=login()
     assert any(r["name"]=="Recovery CI original" for r in call("/rooms"))
     assert not any(r["name"]=="Changed after backup" for r in call("/rooms"))
-    assert call("/administration/recovery",token=token)["last_restore"]["status"]=="complete"
+    state=call("/administration/recovery",token=token)
+    assert state["last_restore"]["status"]=="complete"
+    assert any(r["recovery"] for r in state["backups"])
 else:
     raise ValueError("Unknown test mode")
 print("Release API test passed:",sys.argv[1])
