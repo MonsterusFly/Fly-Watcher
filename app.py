@@ -16,13 +16,14 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.4", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.5", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS server_appearance(id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS extension_defaults(id INTEGER PRIMARY KEY, selected TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS extension_safe_mode(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS room_extensions(room TEXT PRIMARY KEY, selected TEXT NOT NULL);
@@ -699,3 +700,38 @@ async def lobby_maintenance(rid:str,body:MaintenanceRequest,request:Request):
     rate(request)
     if not super_password(body.password): raise HTTPException(403,"Server administrator required")
     return await perform_maintenance(rid,body)
+
+class AppearancePreferences(BaseModel):
+    theme: Literal["original","amoled","ocean","ghost","crimson","light","system"] = "original"
+    accent: str | None = Field(default=None,pattern=r"^#[0-9a-fA-F]{6}$")
+    background: str | None = Field(default=None,pattern=r"^#[0-9a-fA-F]{6}$")
+    panel: str | None = Field(default=None,pattern=r"^#[0-9a-fA-F]{6}$")
+    font: int = Field(default=14,ge=12,le=20)
+    density: Literal["compact","comfortable"] = "comfortable"
+    sidebar: int = Field(default=320,ge=260,le=480)
+
+class ServerAppearance(BaseModel):
+    name: str = Field(default="Fly Watcher",min_length=1,max_length=60)
+    tagline: str = Field(default="Shared browsing",max_length=100)
+    mark: str = Field(default="FW",max_length=4)
+    preferences: AppearancePreferences = Field(default_factory=AppearancePreferences)
+
+class ServerAppearanceEdit(ServerAppearance):
+    password: str = Field(max_length=128)
+
+@app.get("/appearance")
+async def get_appearance():
+    row=db.execute("SELECT config FROM server_appearance WHERE id=1").fetchone()
+    if row:
+        return ServerAppearance.model_validate_json(row["config"]).model_dump()
+    return ServerAppearance().model_dump()
+
+@app.post("/appearance")
+async def save_appearance(body:ServerAppearanceEdit,request:Request):
+    rate(request)
+    if not super_password(body.password): raise HTTPException(403,"Server administrator required")
+    config=ServerAppearance.model_validate(body.model_dump(exclude={"password"}))
+    if not config.name.strip(): raise HTTPException(400,"Server name cannot be blank")
+    db.execute("INSERT OR REPLACE INTO server_appearance VALUES(1,?)",(config.model_dump_json(),))
+    db.commit()
+    return config.model_dump()
