@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.4", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.4.1", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -116,7 +116,7 @@ def occupants(rid):
     now=time.time()
     return [s for s in sessions.values() if s["room"]==rid and s["expires"]>now and s["seen"]>now-30]
 
-ExtensionKey = Literal['adblock','sponsorblock','darkreader']
+ExtensionKey = Literal['adblock','darkreader']
 class Create(BaseModel):
     name: str = Field(min_length=1,max_length=80)
     browser: str
@@ -125,7 +125,7 @@ class Create(BaseModel):
     create_password: str = Field(max_length=128)
     visibility: Literal["listed","unlisted"] = "listed"
     capacity: int = Field(default=8,ge=1,le=8)
-    extensions: list[ExtensionKey] = Field(default_factory=lambda:["adblock"],max_length=3)
+    extensions: list[ExtensionKey] = Field(default_factory=lambda:["adblock"],max_length=2)
 class Join(BaseModel):
     username: str = Field(min_length=1,max_length=40)
     password: str = Field(default="",max_length=128)
@@ -259,9 +259,17 @@ class BrowserInput(BaseModel):
 def allowed(s):
     c=state(s["room"])
     return c["owner"]==s["id"] or (c["shared"] and not c["locked"])
+# Remove retired extension choices without changing any other room settings.
+with db:
+    for entry in db.execute("SELECT room,selected FROM room_extensions").fetchall():
+        previous=json.loads(entry["selected"])
+        selected=[k for k in previous if k in extensions.CATALOG]
+        if selected!=previous:
+            db.execute("UPDATE room_extensions SET selected=? WHERE room=?",(json.dumps(selected),entry["room"]))
+
 def extension_selection(rid):
     row=db.execute("SELECT selected FROM room_extensions WHERE room=?",(rid,)).fetchone()
-    return json.loads(row["selected"]) if row else []
+    return [k for k in json.loads(row["selected"]) if k in extensions.CATALOG] if row else []
 
 def runtime_for(s):
     r=room(s["room"])
@@ -534,7 +542,7 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
     return {"ok":True}
 
 class ExtensionSettings(BaseModel):
-    selected: list[ExtensionKey] = Field(max_length=3)
+    selected: list[ExtensionKey] = Field(max_length=2)
 
 @app.get("/room/extensions")
 async def get_extensions(x_session:str|None=Header(None)):
