@@ -70,6 +70,7 @@ async def security(request: Request, call_next):
 
 @app.on_event("startup")
 async def startup():
+    server_limits()
     async def reaper():
         while True:
             await asyncio.sleep(30)
@@ -206,7 +207,7 @@ async def join(rid:str,body:Join,request:Request):
     admin=super_admin or matches(body.password,r["admin_hash"])
     user=matches(body.password,r["user_hash"])
     if not (admin or user): raise HTTPException(403,"Invalid password")
-    if not super_admin and (server_limits()["maintenance"] or room_stopped(rid)): raise HTTPException(503,"Room temporarily unavailable")
+    if room_stopped(rid) or (not super_admin and server_limits()["maintenance"]): raise HTTPException(503,"Room temporarily unavailable")
     if settings(rid)["archived"]: raise HTTPException(404,"Room unavailable")
     if not admin and len(occupants(rid))>=settings(rid)["capacity"]: raise HTTPException(409,"Room full")
     if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
@@ -839,7 +840,9 @@ async def browser_bookmark(body:BookmarkEdit,x_session:str|None=Header(None)):
 admin_sessions={}
 def server_limits():
     row=db.execute("SELECT config FROM server_limits WHERE id=1").fetchone()
-    return json.loads(row["config"]) if row else {"maintenance":False,"max_rooms":4}
+    config=json.loads(row["config"]) if row else {"maintenance":False,"max_rooms":4}
+    manager.limit=config['max_rooms']
+    return config
 def room_stopped(rid):
     return db.execute("SELECT 1 FROM stopped_rooms WHERE room=?",(rid,)).fetchone() is not None
 def dashboard_auth(token):
@@ -851,7 +854,7 @@ def dashboard_auth(token):
 
 class ServerLimits(BaseModel):
     maintenance: bool=False
-    max_rooms: int=Field(default=4,ge=1,le=4)
+    max_rooms: int=Field(default=4,ge=1,le=32)
 class DashboardAction(BaseModel):
     action: Literal["start","stop","restart","edit","archive","restore","delete","disconnect","revoke","backup","restore_backup","delete_backup","extensions","update","reinstall","rollback","clear","safe_on","safe_off"]
     room: str=Field(pattern=r"^[a-f0-9]{16}$")
@@ -900,7 +903,7 @@ async def dashboard_report(include_storage=False):
             "job":{k:v for k,v in maintenance.jobs.get(rid,{}).items() if k in ("running","stage","received","total")}})
     report={"version":app.version,"uptime_seconds":int(time.monotonic()-administration.STARTED),
             "system":dict(diagnostics.latest),"history":list(diagnostics.history),"hardware":list(detect()),
-            "limits":server_limits(),"rooms":rows,"events":list(administration.events)}
+            "limits":server_limits(),"recommended_rooms":4,"rooms":rows,"events":list(administration.events)}
     if include_storage: report["storage"]=await asyncio.to_thread(administration.storage,data)
     return report
 
@@ -999,4 +1002,23 @@ async def dashboard_action(body:DashboardAction,x_admin:str|None=Header(None)):
         administration.event("Room maintenance: "+action)
         return result
     administration.event("Room action: "+action)
+    return {"ok":True}
+
+@app.get("/administration/preferences")
+async def dashboard_preferences(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    return {"appearance":await get_appearance(),"extensions":default_extensions()}
+
+class DashboardPreferences(BaseModel):
+    appearance: ServerAppearance
+    extensions: list[ExtensionKey]=Field(max_length=3)
+
+@app.post("/administration/preferences")
+async def dashboard_preferences_save(body:DashboardPreferences,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if not body.appearance.name.strip(): raise HTTPException(400,"Server name required")
+    with db:
+        db.execute("INSERT OR REPLACE INTO server_appearance VALUES(1,?)",(body.appearance.model_dump_json(),))
+        db.execute("INSERT OR REPLACE INTO extension_defaults VALUES(1,?)",(json.dumps(list(dict.fromkeys(body.extensions))),))
+    administration.event("Server appearance and extension defaults updated")
     return {"ok":True}
