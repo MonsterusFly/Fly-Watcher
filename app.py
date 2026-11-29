@@ -276,6 +276,7 @@ class BrowserInput(BaseModel):
     x: float = Field(default=0,ge=-1,le=1,allow_inf_nan=False)
     y: float = Field(default=0,ge=-1,le=1,allow_inf_nan=False)
     delta: float = Field(default=0,ge=-10000,le=10000,allow_inf_nan=False)
+    scroll_steps: int = Field(default=3,ge=1,le=10)
     button: int = Field(default=1,ge=1,le=3)
     key: str = Field(default="",max_length=40)
     text: str = Field(default="",max_length=500)
