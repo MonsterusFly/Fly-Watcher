@@ -1,37 +1,36 @@
-# Fly Watcher — dev.4.3
+# Fly Watcher — dev.6.1
 
-Private trusted-viewer shared browser. Existing dev.4.2 TURN and media engine are unchanged.
+Single-container trusted-viewer shared browser with integrated coturn. AMD64 image: `ghcr.io/monsterusfly/fly-watcher:0.1.0-dev.6.1`. Check the Actions publish job before pulling. Private packages require registry authentication; package visibility is controlled by the owner. No Docker socket is required.
 
-## HTTPS deployment
+## New Unraid installation
 
-Use a real DNS hostname (A record pointing to your public IPv4). Check whether TCP 80/443 are already occupied by Unraid or another reverse proxy before starting Caddy. Do not stop an existing management service just to free these ports. If occupied, use your existing HTTPS reverse proxy or a separate proxy host; configure the backend bind and trusted proxy specifically for that deployment.
+Download unraid/fly-watcher.xml from dev.6.1, copy to /boot/config/plugins/dockerMan/templates-user/my-Fly-Watcher.xml, create /mnt/user/appdata/fly-watcher-data owned by UID/GID 10001 (check the image user group with id), then select the template in Docker > Add Container. Host networking, TCP 8790, persistent /data, 1 GiB shared memory. Optionally pass /dev/dri and its render group or NVIDIA runtime devices. Initial admin password is optional; otherwise retrieve the one-time code with docker exec Fly-Watcher cat /data/setup-code. Finish setup on a trusted LAN.
 
-Set FW_DOMAIN in the existing .env (hostname only, no scheme or path). Keep the existing TURN settings; rotate previously disclosed secrets and use a strong creation password. Restrict access to trusted viewers.
+## Existing Compose installations
+
+Keep the old volume. From the same repository directory and Compose project name:
 
 ```sh
 git fetch origin
-git switch dev.4.3
-docker compose -f compose.yaml -f compose.turn.yaml -f compose.https.yaml up -d --build
-docker compose -f compose.yaml -f compose.turn.yaml -f compose.https.yaml ps
-docker compose -f compose.yaml -f compose.turn.yaml -f compose.https.yaml logs --tail 100 caddy
+git switch dev.6.1
+git pull --ff-only origin dev.6.1
+docker compose -f compose.registry.yaml -f compose.intel.yaml pull
+docker compose -f compose.registry.yaml -f compose.intel.yaml up -d --remove-orphans
 ```
 
-Forward WAN TCP 80 and 443 to Caddy (not the Unraid management interface). Keep the working TCP/UDP 3478 and UDP 49160–49200 TURN rules. Remove public TCP 8790 forwarding. HTTPS overlay binds the backend to 127.0.0.1:8790. Local viewers use the same HTTPS hostname, with split DNS or NAT reflection as needed. Caddy persists certificates in its named volumes. No data volume removal.
+Use only the base registry file for CPU-only hosts. Retain the same GPU overlay and FW_RENDER_GID setting where applicable. Existing /data/deployment.json supplies network and admin configuration. Back up the volume with the old container stopped before migration. Never use down -v.
 
-## LAN-only deployment
+For native Unraid GUI migration, use sh unraid/migrate-to-template.sh after reviewing it. It stops the old container, copies rather than moves the named volume, and installs the template. Original data and container remain available for rollback. Do not start both containers concurrently.
 
-Base compose retains direct HTTP port 8790 for trusted LAN use. Do not expose that mode to WAN.
+## Updates
 
-## Limitations
+Use Unraid Check for Updates / Update for the registry-installed container, or docker compose -f compose.registry.yaml -f compose.intel.yaml pull followed by up -d for Compose. Version tags track the named development branch; sha-<commit> tags identify exact builds. Review release changes and back up before updating. Do not grant Fly Watcher access to the Docker socket.
 
-HTTPS does not isolate browser rooms. Chromium still uses --no-sandbox and host networking remains required. A controlling user may navigate to private network resources; do not grant access to untrusted users or use sensitive accounts. TURN remains authenticated with temporary credentials; its existing network configuration is unchanged. Do not expose unrestricted public access. This release requires deployment and regression testing.
+## Networking and security
+
+Host networking; TCP 8790 web, TCP/UDP 3478 TURN and UDP 49160–49200 default relay range. Router forwarding and GPU passthrough remain external. Use a trusted LAN/VPN or configured HTTPS proxy; plain HTTP exposes credentials. Browser rooms are not security boundaries, Chromium uses --no-sandbox, and controlling users can navigate private network resources. Do not offer unrestricted public access. The TURN local listener test does not prove WAN media connectivity.
 
 ## Rollback
 
-Stop the optional Caddy service before switching branches:
-```sh
-docker compose -f compose.yaml -f compose.turn.yaml -f compose.https.yaml stop caddy
-git switch dev.4.2
-docker compose -f compose.yaml -f compose.turn.yaml up -d --build
-```
-Keep the public HTTP forward disabled; rollback is for trusted LAN or VPN testing. Never use down -v.
+For native GUI migration, stop Fly-Watcher, then docker update --restart=unless-stopped fly-watcher-fly-watcher-1 and docker start fly-watcher-fly-watcher-1. Original volume retains pre-migration data; changes made to the new copy are not merged. For Compose, switch to dev.6.0 and rebuild with compose.yaml and the existing GPU overlay. Previous branches remain intact. Never delete data volumes to update.
+
