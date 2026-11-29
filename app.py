@@ -9,6 +9,7 @@ import diagnostics
 import extensions
 import maintenance
 import administration
+import deployment
 import branding
 import browser_management
 import json
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.9", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.6.0", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -73,7 +74,9 @@ async def security(request: Request, call_next):
 
 @app.on_event("startup")
 async def startup():
+    deployment.initialize(digest)
     server_limits()
+    app.state.turn_supervisor=asyncio.create_task(deployment.supervise())
     await asyncio.to_thread(detect)
     async def reaper():
         while True:
@@ -93,6 +96,9 @@ async def startup():
     app.state.extension_checks=asyncio.create_task(check_updates())
 @app.on_event("shutdown")
 async def shutdown():
+    app.state.turn_supervisor.cancel()
+    await asyncio.gather(app.state.turn_supervisor,return_exceptions=True)
+    await deployment.shutdown()
     app.state.reaper.cancel()
     app.state.monitor.cancel()
     app.state.extension_checks.cancel()
@@ -104,8 +110,8 @@ def digest(password, salt=None):
     salt = salt or secrets.token_hex(16)
     return salt + ":" + hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384,r=8,p=1).hex()
 def super_password(password):
-    expected=os.getenv('SUPER_ADMIN_PASSWORD','')
-    return bool(expected) and hmac.compare_digest(expected.encode(),password.encode())
+    expected=deployment.load().get('admin_hash','')
+    return bool(expected) and matches(password,expected)
 
 def matches(password, value):
     return hmac.compare_digest(digest(password,value.split(":")[0]),value)
@@ -167,7 +173,7 @@ class Control(BaseModel):
 @app.get("/")
 async def index(): return FileResponse(Path(__file__).with_name("index.html"))
 @app.get("/health")
-async def health(): return {"status":"ok","streaming":True}
+async def health(): return {"status":"ok","streaming":True,"turn":deployment.status["state"],"setup_required":deployment.setup_required()}
 @app.get("/rooms")
 async def rooms():
     return directory(False)
@@ -1209,3 +1215,63 @@ async def dashboard_join(body:DashboardJoin,request:Request,x_admin:str|None=Hea
                      "expires":admin_sessions[x_admin],"seen":time.time()}
     administration.event("Super administrator joined a room")
     return {"token":token}
+
+class SetupRequest(BaseModel):
+    code: str=Field(max_length=128)
+    password: str=Field(min_length=12,max_length=128)
+    network: deployment.Network
+
+class NetworkEdit(BaseModel):
+    network: deployment.Network
+    rotate: bool=False
+
+class ServiceAction(BaseModel):
+    action: Literal["start","stop","restart","test","gpu_probe"]
+
+@app.get("/setup")
+async def setup_page():
+    return FileResponse(Path(__file__).with_name("setup.html"))
+
+@app.get("/setup/status")
+async def setup_status():
+    return {"required":deployment.setup_required()}
+
+@app.post("/setup")
+async def setup_install(body:SetupRequest,request:Request):
+    rate(request)
+    if not deployment.setup_required(): raise HTTPException(409,"Setup already completed")
+    try: expected=deployment.CODE.read_text().strip()
+    except OSError: raise HTTPException(503,"Setup code unavailable")
+    if not hmac.compare_digest(body.code,expected): raise HTTPException(403,"Invalid setup code")
+    try: await asyncio.to_thread(deployment.validate,body.network)
+    except ValueError as e: raise HTTPException(400,str(e))
+    # Recheck after validation to prevent two simultaneous setup requests.
+    if not deployment.setup_required(): raise HTTPException(409,"Setup already completed")
+    d=deployment.load();d["admin_hash"]=digest(body.password);d["network"]=body.network.model_dump()
+    deployment.save(d);deployment.CODE.unlink(missing_ok=True)
+    await deployment.apply(body.network)
+    return {"ok":True}
+
+@app.get("/administration/deployment")
+async def deployment_state(x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    return {**await asyncio.to_thread(deployment.health),"hardware":list(detect()),"hardware_probe":dict(diagnostics.PROBE_RESULTS)}
+
+@app.post("/administration/deployment")
+async def deployment_save(body:NetworkEdit,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    try: await deployment.apply(body.network,body.rotate)
+    except ValueError as e: raise HTTPException(400,str(e))
+    administration.event("Network configuration updated")
+    return await asyncio.to_thread(deployment.health)
+
+@app.post("/administration/deployment/service")
+async def deployment_service(body:ServiceAction,x_admin:str|None=Header(None)):
+    dashboard_auth(x_admin)
+    if body.action=="test": return await deployment.test_turn()
+    if body.action=="gpu_probe":
+        detect.cache_clear()
+        return {"hardware":list(await asyncio.to_thread(detect)),"probe":dict(diagnostics.PROBE_RESULTS)}
+    await deployment.control(body.action)
+    administration.event("TURN service "+body.action)
+    return await asyncio.to_thread(deployment.health)
