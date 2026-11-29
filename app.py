@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.8", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.9", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -74,6 +74,7 @@ async def security(request: Request, call_next):
 @app.on_event("startup")
 async def startup():
     server_limits()
+    await asyncio.to_thread(detect)
     async def reaper():
         while True:
             await asyncio.sleep(30)
@@ -310,6 +311,7 @@ def extension_selection(rid):
 def runtime_for(s):
     r=room(s["room"])
     if room_stopped(r["id"]): raise HTTPException(503,"Room stopped by server administrator")
+    if r["id"] not in manager.rooms and diagnostics.protection(): raise HTTPException(503,"Server memory pressure; try again later")
     if r["id"] not in manager.rooms and len(manager.rooms)>=server_limits()["max_rooms"]: raise HTTPException(503,"Active room limit reached")
     try:
         runtime=manager.get(r["id"],r["browser"],quality(r["id"]),effective_extensions(r["id"]))
@@ -405,7 +407,10 @@ async def browser_offer(body:Offer,x_session:str|None=Header(None)):
     try:
         async with runtime.lock:
             await runtime.ensure()
-            return await runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time(),s["id"])
+            if diagnostics.protection() and not any(v==s["id"] for v in runtime.stream.identities.values()): raise HTTPException(503,"Server memory pressure; try again later")
+            return await asyncio.wait_for(runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time(),s["id"]),timeout=60)
+    except HTTPException:
+        raise
     except Exception as e:
         import logging
         logging.getLogger("uvicorn.error").exception("WebRTC negotiation failed")
@@ -451,6 +456,11 @@ async def input_ws(ws:WebSocket):
         except (RuntimeError,WebSocketDisconnect,ConnectionClosed,OSError): pass
 
 class ViewerMetrics(BaseModel):
+    jitter_ms: float | None = Field(default=None,ge=0,le=60000,allow_inf_nan=False)
+    video_buffer_ms: float | None = Field(default=None,ge=0,le=60000,allow_inf_nan=False)
+    audio_buffer_ms: float | None = Field(default=None,ge=0,le=60000,allow_inf_nan=False)
+    connect_ms: float | None = Field(default=None,ge=0,le=300000,allow_inf_nan=False)
+    dropped_frames: int | None = Field(default=None,ge=0,le=2147483647)
     fps: float | None = Field(default=None,ge=0,le=240,allow_inf_nan=False)
     width: int | None = Field(default=None,ge=0,le=8192)
     height: int | None = Field(default=None,ge=0,le=8192)
@@ -896,16 +906,17 @@ async def dashboard_report(include_storage=False):
     rows=[]
     for r in db.execute("SELECT id,name,browser FROM rooms").fetchall():
         rid=r["id"]; runtime=manager.rooms.get(rid)
-        peers=(await diagnostics.snapshot(manager,rid,sessions))["room"]["viewers"] if runtime else []
+        perf=(await diagnostics.snapshot(manager,rid,sessions))["room"] if runtime else {}
+        peers=perf.get("viewers",[])
         rows.append({**dict(r),**settings(rid),"stopped":room_stopped(rid),
             "running":bool(runtime and runtime.browser and runtime.browser.returncode is None),
             "users":[{k:s[k] for k in ("id","username","admin","super_admin")} for s in occupants(rid)],
-            "control":dict(state(rid)),"quality":quality(rid),"peers":peers,
+            "control":dict(state(rid)),"quality":quality(rid),"peers":peers,"performance":{k:v for k,v in perf.items() if k!="viewers"},
             "extensions":extension_selection(rid),"safe_mode":safe_mode(rid),
             "backups":maintenance.backups(data/"profile-backups"/rid),
             "job":{k:v for k,v in maintenance.jobs.get(rid,{}).items() if k in ("running","stage","received","total")}})
     report={"version":app.version,"uptime_seconds":int(time.monotonic()-administration.STARTED),
-            "system":dict(diagnostics.latest),"history":list(diagnostics.history),"hardware":list(detect()),
+            "system":dict(diagnostics.latest),"history":list(diagnostics.history),"hardware":list(detect()),"hardware_probe":dict(diagnostics.PROBE_RESULTS),
             "limits":server_limits(),"recommended_rooms":4,"rooms":rows,"events":list(administration.events)}
     if include_storage: report["storage"]=await asyncio.to_thread(administration.storage,data)
     return report
@@ -926,7 +937,7 @@ async def dashboard_diagnostics(x_admin:str|None=Header(None)):
     # Do not export room names, IDs, usernames, URLs or raw logs.
     report=await dashboard_report(True)
     report.pop("events",None)
-    report["rooms"]=[{k:r[k] for k in ("browser","running","stopped","quality","peers","extensions","safe_mode")} for r in report["rooms"]]
+    report["rooms"]=[{k:r[k] for k in ("browser","running","stopped","quality","peers","extensions","safe_mode","performance")} for r in report["rooms"]]
     return Response(diagnostics.archive(report),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=fly-watcher-server-diagnostics.zip"})
 
 @app.post("/administration/limits")
@@ -978,6 +989,7 @@ async def dashboard_action(body:DashboardAction,x_admin:str|None=Header(None)):
                 manager.rooms.pop(rid,None)
         controls.pop(rid,None)
     elif action in ("start","restart"):
+        if rid not in manager.rooms and diagnostics.protection(): raise HTTPException(503,"Server memory pressure; try again later")
         if rid not in manager.rooms and len(manager.rooms)>=server_limits()["max_rooms"]: raise HTTPException(409,"Active room limit reached")
         try:
             runtime=manager.get(rid,r["browser"],quality(rid),effective_extensions(rid))
