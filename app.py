@@ -338,6 +338,25 @@ async def browser_input(body:BrowserInput,x_session:str|None=Header(None)):
     except ValueError as e: raise HTTPException(400,str(e))
     except RuntimeError as e: raise HTTPException(503,str(e))
     return {"ok":True}
+class ClipboardRequest(BaseModel):
+    action: Literal["paste","copy","read"]
+    text: str = Field(default="",max_length=16384)
+
+@app.post("/browser/clipboard")
+async def browser_clipboard(body:ClipboardRequest,x_session:str|None=Header(None)):
+    s=authenticate(x_session)
+    if not allowed(s): raise HTTPException(403,"Take control first")
+    runtime=runtime_for(s)
+    try:
+        async with runtime.lock:
+            await runtime.ensure()
+            if not allowed(authenticate(x_session)): raise HTTPException(403,"Browser control denied")
+            text=await runtime.clipboard(body.action,body.text)
+            if not allowed(authenticate(x_session)): raise HTTPException(403,"Browser control denied")
+            return {"text":text}
+    except ValueError as e: raise HTTPException(400,str(e))
+    except RuntimeError as e: raise HTTPException(503,str(e))
+
 @app.post("/browser/restart")
 async def browser_restart(x_session:str|None=Header(None)):
     s=authenticate(x_session)
