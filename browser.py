@@ -172,9 +172,10 @@ class Runtime:
             finally:
                 d.close()
         elif body.kind == "key":
-            if not re.fullmatch(r"(?:(?:ctrl|alt)\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", body.key):
+            key = re.sub(r"Backspace$", "BackSpace", body.key)
+            if not re.fullmatch(r"(?:(?:ctrl|alt)\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", key):
                 raise ValueError("Unsupported key")
-            await self.command("xdotool", "key", "--clearmodifiers", body.key)
+            await self.command("xdotool", "key", "--clearmodifiers", key)
         elif body.kind == "text":
             if not body.text or len(body.text)>500 or any(ord(c)<32 or ord(c)>126 for c in body.text):
                 raise ValueError("Preview supports printable ASCII text only")
