@@ -4,13 +4,14 @@ import logging
 import time
 import os, hmac, hashlib, base64
 import aioice.ice
-logging.getLogger('aioice').setLevel(logging.DEBUG)
+logging.getLogger('aioice').setLevel(logging.WARNING)
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCBundlePolicy, RTCIceServer
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 from aiortc import MediaStreamTrack
 import aiortc.rtcrtpsender as sender_module
 from contextvars import ContextVar
 from hardware import HardwareH264, detect
+from collections import deque
 encoder_mode = ContextVar('encoder_mode', default='cpu')
 encoder_fps = ContextVar('encoder_fps', default=30)
 
@@ -91,6 +92,38 @@ def viewer_quality(room, profile):
     return {"height": min(h, room["height"]), "fps": min(fps, room["fps"]),
             "bitrate": min(kbps, room["bitrate"])}
 
+class BoundedAudio(MediaStreamTrack):
+    """Drain the relay continuously; retain at most 120 ms of 20 ms audio frames."""
+    kind = "audio"
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.queue = asyncio.Queue(maxsize=6)
+        self.dropped = 0
+        self.task = asyncio.create_task(self.pump())
+    async def pump(self):
+        try:
+            while True:
+                frame = await self.source.recv()
+                if self.queue.full():
+                    self.queue.get_nowait()
+                    self.dropped += 1
+                self.queue.put_nowait(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if self.queue.full(): self.queue.get_nowait()
+            self.queue.put_nowait(None)
+    async def recv(self):
+        from aiortc.mediastreams import MediaStreamError
+        frame = await self.queue.get()
+        if frame is None: raise MediaStreamError
+        return frame
+    def stop(self):
+        super().stop()
+        self.task.cancel()
+        self.source.stop()
+
 class ViewerTrack(MediaStreamTrack):
     def __init__(self, source, quality=None):
         super().__init__()
@@ -99,6 +132,7 @@ class ViewerTrack(MediaStreamTrack):
         self.count = 0
         self.quality = quality
         self.next_frame_time = None
+        self.copy_ms = deque(maxlen=120)
 
     async def recv(self):
         frame = await self.source.recv()
@@ -112,6 +146,7 @@ class ViewerTrack(MediaStreamTrack):
                     self.next_frame_time = max(self.next_frame_time + interval, stamp)
                     break
                 frame = await self.source.recv()
+        started=time.perf_counter()
         try:
             result = copy_frame(frame)
             if self.kind == "video" and self.quality and result.height > self.quality["height"]:
@@ -121,6 +156,7 @@ class ViewerTrack(MediaStreamTrack):
         except Exception:
             log.exception("Viewer %s frame copy failed", self.kind)
             raise
+        self.copy_ms.append((time.perf_counter()-started)*1000)
         self.count += 1
         if self.count == 1:
             log.info("Viewer %s first independent frame delivered", self.kind)
@@ -151,15 +187,23 @@ class Stream:
         self.peers = set()
         self.tracks = {}
         self.identities = {}
+        self.offer_ms = deque(maxlen=60)
+        self.capture_ms = deque(maxlen=60)
+        self.source_idle = None
 
     async def start(self):
+        if self.source_idle:
+            self.source_idle.cancel()
+            self.source_idle=None
         if self.video is not None:
             return
+        started=time.perf_counter()
         try:
             self.video = await asyncio.to_thread(MediaPlayer, self.runtime.display,
                 format="x11grab", options={"video_size":"%dx%d" % self.runtime.dimensions,"framerate":str(self.runtime.quality["fps"]),"draw_mouse":"1"})
             self.audio = await asyncio.to_thread(MediaPlayer, self.runtime.sink+".monitor",
                 format="pulse", options={"sample_rate":"48000","channels":"2"})
+            self.capture_ms.append((time.perf_counter()-started)*1000)
             if not self.video.video or not self.audio.audio:
                 raise RuntimeError("Capture source unavailable")
         except Exception:
@@ -167,6 +211,9 @@ class Stream:
             raise
 
     def stop_sources(self):
+        if self.source_idle:
+            self.source_idle.cancel()
+            self.source_idle=None
         for player in (self.video,self.audio):
             if player:
                 for track in (player.video,player.audio):
@@ -174,7 +221,7 @@ class Stream:
         self.video = self.audio = None
         self.relay = MediaRelay()
 
-    async def close_peer(self, pc):
+    async def close_peer(self, pc, keep_sources=False):
         if pc not in self.peers: return
         self.peers.discard(pc)
         self.identities.pop(pc, None)
@@ -184,7 +231,7 @@ class Stream:
             for track in self.tracks.pop(pc, []):
                 track.stop()
         log.info('Room %s peer closed; viewers=%s', self.runtime.rid, len(self.peers))
-        if not self.peers:
+        if not self.peers and not keep_sources:
             self.stop_sources()
 
     async def close(self):
@@ -193,10 +240,11 @@ class Stream:
         self.stop_sources()
 
     async def offer(self, body, alive, identity):
+        started=time.perf_counter()
         # A replacement offer from the same viewing session must not accumulate peers.
         for old, owner in list(self.identities.items()):
             if owner == identity:
-                await self.close_peer(old)
+                await self.close_peer(old,keep_sources=True)
         settings = viewer_quality(self.runtime.quality, body.profile)
         mode = self.runtime.quality.get("encoder","auto")
         available = detect() if mode != "cpu" else ()
@@ -207,6 +255,7 @@ class Stream:
         remote = [line for line in body.sdp.splitlines() if line.startswith("a=candidate:")]
         log.info("ICE remote candidate count=%s types=%s", len(remote), [line.split()[7] if len(line.split())>7 else "unknown" for line in remote])
         if not remote:
+            if not self.peers: self.stop_sources()
             raise RuntimeError("Viewer offer has no ICE candidates")
         await self.start()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in ice_servers(identity)], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
@@ -230,7 +279,7 @@ class Stream:
             # Establish the sending tracks and shared ICE transport before applying
             # the browser's bundled offer. Gather explicitly on that transport.
             video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False), settings)
-            audio = ViewerTrack(self.relay.subscribe(self.audio.audio, buffered=True))
+            audio = ViewerTrack(BoundedAudio(self.relay.subscribe(self.audio.audio, buffered=False)))
             self.tracks[pc] = [video, audio]
             vt = pc.addTransceiver(video, direction="sendonly")
             if hardware:
@@ -265,8 +314,9 @@ class Stream:
                 log.error("ICE gathering produced no candidates; gathering state=%s", pc.iceGatheringState)
                 raise RuntimeError("No local ICE candidates; inspect UDP bind diagnostics")
             asyncio.create_task(watch())
-            log.info("WebRTC local ICE candidates: %s", [line for line in pc.localDescription.sdp.splitlines() if line.startswith("a=candidate:")])
+            log.info("WebRTC local ICE candidate count: %s", sum(line.startswith("a=candidate:") for line in pc.localDescription.sdp.splitlines()))
+            self.offer_ms.append((time.perf_counter()-started)*1000)
             return {"sdp":pc.localDescription.sdp,"type":pc.localDescription.type,"quality":settings}
-        except Exception:
+        except BaseException:
             await self.close_peer(pc)
             raise
