@@ -1,32 +1,5 @@
+# Compatibility overlay only. TURN is integrated in dev.6.0.
 services:
-  coturn:
-    image: coturn/coturn:4.6.3
-    network_mode: host
-    restart: unless-stopped
-    command:
-      - --no-cli
-      - --no-tls
-      - --no-dtls
-      - --fingerprint
-      - --use-auth-secret
-      - --static-auth-secret=${TURN_SECRET:?Set a strong TURN_SECRET in .env}
-      - --realm=fly-watcher
-      - --listening-ip=${TURN_LOCAL_HOST:-192.168.3.21}
-      - --relay-ip=${TURN_LOCAL_HOST:-192.168.3.21}
-      - --external-ip=${TURN_PUBLIC_IP:?Set TURN_PUBLIC_IP in .env}/${TURN_LOCAL_HOST:-192.168.3.21}
-      - --listening-port=3478
-      - --min-port=49160
-      - --max-port=49200
-      - --no-tcp-relay
-      - --no-multicast-peers
-      - --denied-peer-ip=0.0.0.0-0.255.255.255
-      - --denied-peer-ip=10.0.0.0-10.255.255.255
-      - --denied-peer-ip=127.0.0.0-127.255.255.255
-      - --denied-peer-ip=169.254.0.0-169.254.255.255
-      - --denied-peer-ip=172.16.0.0-172.31.255.255
-      - --denied-peer-ip=192.168.0.0-192.168.255.255
-      - --allowed-peer-ip=${TURN_LOCAL_HOST:-192.168.3.21}
-      - --user-quota=4
-      - --total-quota=32
-      - --max-bps=1000000
-      - --log-file=stdout
+  fly-watcher:
+    environment:
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
