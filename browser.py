@@ -154,6 +154,42 @@ class Runtime:
             self.frame_at = time.monotonic()
             return self.frame
 
+    async def clipboard(self, action, text=""):
+        # xclip owns the X11 clipboard on this room's isolated display.
+        if action == "paste":
+            payload=text.encode("utf-8")
+            if len(payload)>16384 or "\x00" in text:
+                raise ValueError("Clipboard text exceeds 16 KiB or contains NUL")
+            p=await asyncio.create_subprocess_exec("xclip","-selection","clipboard","-in","-silent",env=self.env,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL,start_new_session=True)
+            try:
+                await asyncio.wait_for(p.communicate(payload),5)
+            except asyncio.TimeoutError:
+                p.kill()
+                await p.wait()
+                raise RuntimeError("Clipboard write timed out")
+            if p.returncode: raise RuntimeError("Clipboard write failed")
+            await self.command("xdotool","key","--clearmodifiers","ctrl+v")
+            return ""
+        if action == "copy":
+            await self.command("xdotool","key","--clearmodifiers","ctrl+c")
+            await asyncio.sleep(.2)
+        p=await asyncio.create_subprocess_exec("xclip","-selection","clipboard","-out",env=self.env,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out=await asyncio.wait_for(p.stdout.readexactly(16385),3)
+            raise ValueError("Remote clipboard exceeds 16 KiB")
+        except asyncio.IncompleteReadError as e:
+            out=e.partial
+            await p.wait()
+            if p.returncode: raise ValueError("No remote text clipboard available")
+            return out.decode("utf-8",errors="replace")
+        except asyncio.TimeoutError:
+            raise RuntimeError("Clipboard read timed out")
+        finally:
+            if p.returncode is None:
+                try: p.kill()
+                except ProcessLookupError: pass
+                await p.wait()
+
     async def input(self, body):
         # Use complete clicks and key presses, not held state, in this preview.
         if body.kind in ("move", "click", "scroll"):
@@ -173,7 +209,7 @@ class Runtime:
                 d.close()
         elif body.kind == "key":
             key = re.sub(r"Backspace$", "BackSpace", body.key)
-            if not re.fullmatch(r"(?:(?:ctrl|alt)\+)?(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", key):
+            if not re.fullmatch(r"(?:(?:ctrl|alt|shift)\+){0,2}(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", key):
                 raise ValueError("Unsupported key")
             await self.command("xdotool", "key", "--clearmodifiers", key)
         elif body.kind == "text":
