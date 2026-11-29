@@ -11,10 +11,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --no-binary=av -r requirements.txt && python -c "import av; assert {'x11grab','pulse'} <= av.formats_available, 'Missing capture devices'; import aiortc" && useradd --uid 10001 --create-home watcher && mkdir /data && chown watcher:watcher /data
 RUN mkdir -p /var/lib/turn && chown -R watcher:watcher /var/lib/turn
 RUN mkdir -p /tmp/.X11-unix /tmp/fw-runtime && chmod 1777 /tmp/.X11-unix && chown watcher:watcher /tmp/fw-runtime && chmod 700 /tmp/fw-runtime
-COPY recovery.py deployment.py setup.html branding.py branding.js administration.html administration.py browser_management.py maintenance.py extensions.py app.py browser.py streaming.py hardware.py diagnostics.py index.html start.sh ./
+COPY test_recovery.py recovery.py deployment.py setup.html branding.py branding.js administration.html administration.py browser_management.py maintenance.py extensions.py app.py browser.py streaming.py hardware.py diagnostics.py index.html start.sh ./
 RUN python -c "from streaming import copy_frame; import av; v=av.VideoFrame(1280,720,'bgr0'); a=av.AudioFrame(format='s16',layout='stereo',samples=960); a.sample_rate=48000; assert copy_frame(v).width==1280; assert copy_frame(a).samples==960"
 RUN python -m py_compile recovery.py deployment.py branding.py administration.py browser_management.py maintenance.py extensions.py app.py browser.py streaming.py hardware.py diagnostics.py
 USER watcher
+RUN python -m unittest -v test_recovery
 ENV PYTHONFAULTHANDLER=1 DATA_DIR=/data XDG_RUNTIME_DIR=/tmp/fw-runtime PULSE_SERVER=unix:/tmp/fw-runtime/pulse/native
 EXPOSE 8790 3478/tcp 3478/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD pactl info >/dev/null 2>&1 && python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/health',timeout=3)" || exit 1
