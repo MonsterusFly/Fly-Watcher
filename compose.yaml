@@ -1,7 +1,7 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.5.0.3
+    image: fly-watcher:0.1.0-dev.5.0.4
     network_mode: host
     environment:
       FW_BIND_HOST: ${FW_BIND_HOST:-0.0.0.0}
