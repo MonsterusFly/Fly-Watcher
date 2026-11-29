@@ -13,13 +13,14 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.1", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS public_rooms(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS room_settings(room TEXT PRIMARY KEY, visibility TEXT NOT NULL DEFAULT 'listed', capacity INTEGER NOT NULL DEFAULT 8, archived INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS encoder_preferences(room TEXT PRIMARY KEY, encoder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quality(room TEXT PRIMARY KEY, height INTEGER NOT NULL, fps INTEGER NOT NULL, bitrate INTEGER NOT NULL);
@@ -78,6 +79,10 @@ async def shutdown():
 def digest(password, salt=None):
     salt = salt or secrets.token_hex(16)
     return salt + ":" + hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384,r=8,p=1).hex()
+def super_password(password):
+    expected=os.getenv('SUPER_ADMIN_PASSWORD','')
+    return len(expected)>=16 and hmac.compare_digest(expected.encode(),password.encode())
+
 def matches(password, value):
     return hmac.compare_digest(digest(password,value.split(":")[0]),value)
 def room(rid):
@@ -111,14 +116,14 @@ def occupants(rid):
 class Create(BaseModel):
     name: str = Field(min_length=1,max_length=80)
     browser: str
-    user_password: str = Field(min_length=8,max_length=128)
+    user_password: str = Field(default="",max_length=128)
     admin_password: str = Field(min_length=8,max_length=128)
     create_password: str = Field(max_length=128)
     visibility: Literal["listed","unlisted"] = "listed"
     capacity: int = Field(default=8,ge=1,le=8)
 class Join(BaseModel):
     username: str = Field(min_length=1,max_length=40)
-    password: str = Field(max_length=128)
+    password: str = Field(default="",max_length=128)
 class Chat(BaseModel):
     message: str = Field(min_length=1,max_length=1000)
 class Control(BaseModel):
@@ -131,7 +136,24 @@ async def index(): return FileResponse(Path(__file__).with_name("index.html"))
 async def health(): return {"status":"ok","streaming":True}
 @app.get("/rooms")
 async def rooms():
-    return [{**dict(r),"occupancy":len(occupants(r["id"])),"capacity":settings(r["id"])["capacity"]} for r in db.execute("SELECT id,name,browser FROM rooms") if settings(r["id"])["visibility"]=="listed" and not settings(r["id"])["archived"]]
+    return directory(False)
+
+def directory(all_rooms):
+    result=[]
+    for r in db.execute("SELECT id,name,browser FROM rooms"):
+        q=settings(r["id"])
+        if q["archived"] or (not all_rooms and q["visibility"]!="listed"): continue
+        result.append({"id":r["id"],"name":r["name"],"browser":r["browser"],"occupancy":len(occupants(r["id"])),"capacity":q["capacity"],"visibility":q["visibility"],"password_required":db.execute("SELECT 1 FROM public_rooms WHERE room=?",(r["id"],)).fetchone() is None})
+    return result
+
+class SuperDirectory(BaseModel):
+    password: str = Field(max_length=128)
+
+@app.post("/rooms/super-directory")
+async def super_directory(body:SuperDirectory,request:Request):
+    rate(request)
+    if not super_password(body.password): raise HTTPException(403,"Invalid server administrator password")
+    return directory(True)
 @app.post("/rooms")
 async def create(body:Create,request:Request):
     rate(request)
@@ -143,20 +165,22 @@ async def create(body:Create,request:Request):
     rid=secrets.token_hex(8)
     db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",(rid,body.name,body.browser,digest(body.user_password),digest(body.admin_password)))
     db.execute("INSERT INTO room_settings VALUES(?,?,?,0)",(rid,body.visibility,body.capacity))
+    if not body.user_password: db.execute("INSERT INTO public_rooms VALUES(?)",(rid,))
     db.commit()
     return {"id":rid}
 @app.post("/rooms/{rid}/join")
 async def join(rid:str,body:Join,request:Request):
     rate(request)
     r=room(rid)
-    admin=matches(body.password,r["admin_hash"])
+    super_admin=super_password(body.password)
+    admin=super_admin or matches(body.password,r["admin_hash"])
     user=matches(body.password,r["user_hash"])
     if not (admin or user): raise HTTPException(403,"Invalid password")
     if settings(rid)["archived"]: raise HTTPException(404,"Room unavailable")
     if not admin and len(occupants(rid))>=settings(rid)["capacity"]: raise HTTPException(409,"Room full")
     if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
     token=secrets.token_urlsafe(32)
-    sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":body.username,"admin":admin,"expires":time.time()+86400,"seen":time.time()}
+    sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":body.username,"admin":admin,"super_admin":super_admin,"expires":time.time()+86400,"seen":time.time()}
     return {"token":token}
 class Quality(BaseModel):
     height: Literal[480,720,1080] = 720
@@ -181,7 +205,7 @@ async def get_state(x_session:str|None=Header(None)):
     if c["owner"] not in {u["id"] for u in users}: c["owner"]=None
     messages=[dict(r) for r in db.execute("SELECT username,message,created FROM chat WHERE room=? ORDER BY id DESC LIMIT 100",(rid,))]
     r=room(rid)
-    return {"room":{"id":rid,"name":r["name"],"browser":r["browser"],**settings(rid)},"me":{k:s[k] for k in ("id","username","admin")},"users":users,"control":c,"chat":messages[::-1],"streaming":True,"quality":quality(rid),"hardware":list(detect())}
+    return {"room":{"id":rid,"name":r["name"],"browser":r["browser"],**settings(rid)},"me":{**{k:s[k] for k in ("id","username","admin")},"super_admin":s.get("super_admin",False)},"users":users,"control":c,"chat":messages[::-1],"streaming":True,"quality":quality(rid),"hardware":list(detect())}
 @app.post("/chat")
 async def chat(body:Chat,x_session:str|None=Header(None)):
     s=authenticate(x_session)
@@ -389,7 +413,7 @@ class RoomEdit(BaseModel):
     capacity: int = Field(ge=1,le=8)
 class PasswordChange(BaseModel):
     current_admin_password: str = Field(max_length=128)
-    user_password: str = Field(min_length=8,max_length=128)
+    user_password: str = Field(default="",max_length=128)
     admin_password: str = Field(min_length=8,max_length=128)
 class Kick(BaseModel):
     target: str = Field(max_length=32)
@@ -432,9 +456,11 @@ async def change_passwords(body:PasswordChange,request:Request,x_session:str|Non
     s=monitor_admin(x_session)
     rate(request)
     rid=s["room"]
-    if not matches(body.current_admin_password,room(rid)["admin_hash"]): raise HTTPException(403,"Invalid administrator password")
+    if not (matches(body.current_admin_password,room(rid)["admin_hash"]) or (s.get("super_admin") and super_password(body.current_admin_password))): raise HTTPException(403,"Invalid administrator password")
     if body.user_password==body.admin_password: raise HTTPException(400,"Use distinct passwords")
     db.execute("UPDATE rooms SET user_hash=?,admin_hash=? WHERE id=?",(digest(body.user_password),digest(body.admin_password),rid))
+    db.execute("DELETE FROM public_rooms WHERE room=?",(rid,))
+    if not body.user_password: db.execute("INSERT INTO public_rooms VALUES(?)",(rid,))
     db.commit()
     await disconnect_members(rid,lambda t,v:t!=x_session)
     return {"ok":True}
@@ -445,7 +471,7 @@ async def archive_room(body:ArchiveRoom,request:Request,x_session:str|None=Heade
     rate(request)
     rid=s["room"]
     r=room(rid)
-    if body.confirm_name!=r["name"] or not matches(body.current_admin_password,r["admin_hash"]):
+    if body.confirm_name!=r["name"] or not (matches(body.current_admin_password,r["admin_hash"]) or (s.get("super_admin") and super_password(body.current_admin_password))):
         raise HTTPException(403,"Confirmation failed")
     q=settings(rid)
     db.execute("INSERT OR REPLACE INTO room_settings VALUES(?,?,?,1)",(rid,q["visibility"],q["capacity"]))
@@ -466,7 +492,7 @@ class RestoreRoom(BaseModel):
 async def restore_room(body:RestoreRoom,request:Request):
     rate(request)
     r=room(body.room_id)
-    if not matches(body.admin_password,r["admin_hash"]): raise HTTPException(403,"Invalid administrator password")
+    if not (matches(body.admin_password,r["admin_hash"]) or super_password(body.admin_password)): raise HTTPException(403,"Invalid administrator password")
     db.execute("UPDATE room_settings SET archived=0 WHERE room=?",(body.room_id,))
     db.commit()
     return {"ok":True}
