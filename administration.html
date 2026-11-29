@@ -2,8 +2,12 @@
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fly Watcher administration</title>
 <style>
 :root{color-scheme:dark;--bg:#0b0e14;--panel:#141923;--line:#303949;--accent:#7967ed;--muted:#a4b0c2}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#eef2fa;font:14px system-ui}header,main{padding:16px;max-width:1500px;margin:auto}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1,h2,h3,p{margin:0}h1{font-size:21px}h2{font-size:17px}h3{font-size:14px}small,p,label{color:var(--muted)}a{color:#b9afff}section,article,dialog{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}section{margin-bottom:12px}button,input,select{font:inherit;color:inherit;background:#202b3c;border:1px solid var(--line);padding:9px;border-radius:7px;min-width:0}button{cursor:pointer}button:hover{background:#35445c}button:disabled{opacity:.45;cursor:not-allowed}button.primary{background:var(--accent);color:white}button.danger{background:#713345;color:white}form,label{display:grid;gap:8px}form{margin-top:10px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}.metric{font-size:26px;font-weight:650}.rooms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px}.room{display:grid;gap:10px}.room h3{overflow-wrap:anywhere}.pill{font-size:11px;border:1px solid var(--line);border-radius:99px;padding:4px 8px}.good{color:#91e5bc}.muted{color:var(--muted)}.dangerText{color:#ffabb8}details summary{cursor:pointer;font-weight:600}details[open]>summary{margin-bottom:10px}ul{margin:0;padding-left:18px}#events{max-height:260px;overflow:auto;display:grid;gap:6px}#login{max-width:450px;margin:40px auto}#notice{min-height:24px;white-space:pre-wrap;overflow-wrap:anywhere}dialog{color:inherit;width:min(480px,calc(100% - 24px))}dialog::backdrop{background:#000b}[hidden]{display:none!important}#filters{margin:12px 0}#filters input{flex:1}#storageText{white-space:pre-line}#roomList article .row button{font-size:12px}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #a99bff}progress{width:100%;accent-color:var(--accent)}@media(max-width:600px){header,main{padding:10px}input,select,button{min-height:42px}section,article{padding:12px}}
+/* Shared appearance tokens from the main interface */
+:root{--text:#eef2fa;--page-text:#eef2fa;--page-muted:#a4b0c2;--field:#101722;--raised:#1c2635;--button:#263249;--button-hover:#374666;--accent-text:#fff;--accent-label:#a99bff;--ui-font:14px;--ui-small:12px;--ui-tiny:11px}
+body{color:var(--page-text);font-size:var(--ui-font)}header{background:var(--panel);color:var(--text);max-width:none;border-bottom:1px solid var(--line);padding:12px 20px}section,article,dialog{background:var(--panel);color:var(--text)}input,select{background:var(--field);color:var(--text)}button{background:var(--button);color:var(--text)}button:hover{background:var(--button-hover)}button.primary{background:var(--accent);color:var(--accent-text)}button.primary:hover{background:var(--accent);filter:brightness(1.1)}button.danger{background:#713345;color:white}button.danger:hover{background:#914459}a{color:var(--accent-label)}#notice{color:var(--page-muted)}.good{color:var(--text);border-color:#2c9561}.dangerText{color:var(--text)}h1{font-size:calc(var(--ui-font) + 6px)}h2{font-size:calc(var(--ui-font) + 3px)}h3{font-size:var(--ui-font)}.pill,#roomList article .row button{font-size:var(--ui-small)}.metric{font-size:calc(var(--ui-font) + 12px)}.dashboardBrand{display:flex;align-items:center;gap:10px;min-width:0}.dashboardBrand h1{overflow-wrap:anywhere}.dashboardBrand #brandMark{background:var(--accent);color:var(--accent-text);border-radius:9px;padding:8px;font-weight:750;flex-shrink:0}button:focus-visible,input:focus-visible,select:focus-visible{outline-color:var(--accent)}
+:root[data-density=compact] section,:root[data-density=compact] article{padding:10px}:root[data-density=compact] .room{gap:6px}:root[data-density=compact] .grid,:root[data-density=compact] .rooms{gap:6px}
 </style>
-<header><div><small>SUPER ADMINISTRATION · dev.5.7</small><h1>Fly Watcher control centre</h1></div><div class="row"><a href="/">Return to lobby</a><button id="logout" hidden>Lock dashboard</button></div></header>
+<header><div class="dashboardBrand"><span id="brandMark">FW</span><div><small>SUPER ADMINISTRATION · dev.5.7</small><h1 id="dashboardTitle">Fly Watcher control centre</h1><span id="brandName" hidden>Fly Watcher</span><small id="brandTagline">Shared browsing</small></div></div><div class="row"><a href="/">Return to lobby</a><button id="logout" hidden>Lock dashboard</button></div></header>
 <main><p id="notice" role="status"></p><section id="login"><h2>Server administrator login</h2><form id="loginForm"><label>Password<input id="password" type="password" required maxlength="128" autocomplete="current-password"></label><button class="primary">Unlock dashboard</button></form><p>Dashboard sessions expire after 30 minutes.</p></section>
 <div id="dashboard" hidden><section><div class="row"><h2 class="grow">Server overview</h2><button id="reload">Refresh</button><button id="download">Diagnostics ZIP</button></div><div id="metrics" class="grid"></div><p id="hardware"></p><p id="network"></p></section>
 <section><h2>Server configuration</h2><form id="limitsForm"><label>Maximum active rooms<select id="limit"><option>1</option><option>2</option><option>3</option><option>4</option></select></label><label class="row"><input id="maintenance" type="checkbox"> Maintenance mode — block new non-super-admin joins</label><button>Save configuration</button></form><p>Existing streams are not stopped when the active room limit is lowered.</p></section>
@@ -14,6 +18,60 @@
 <dialog id="confirmDialog"><form id="confirmForm"><h2 id="confirmTitle">Confirm action</h2><p id="confirmMessage"></p><label id="confirmLabel" hidden>Type room name<input id="confirmValue" maxlength="80"></label><div class="row"><button type="button" id="cancel">Cancel</button><button type="submit" class="danger">Confirm</button></div></form></dialog>
 <script>
 const $=id=>document.getElementById(id);
+const palettes={
+ original:['Original Dark','#0b0e14','#141923','#7967ed'],
+ amoled:['AMOLED','#000000','#101010','#a78bfa'],
+ ocean:['Ocean Blue','#081421','#12283d','#38bdf8'],
+ ghost:['Ghost Green','#09130e','#14251b','#22c55e'],
+ crimson:['Crimson','#180b10','#30151e','#f43f5e'],
+ light:['Light','#e8ecf3','#ffffff','#6554d9']
+};
+const systemTheme=matchMedia('(prefers-color-scheme:dark)');
+const appearanceFactory={theme:'original',accent:null,background:null,panel:null,font:14,density:'comfortable',sidebar:320};
+let serverAppearance={name:'Fly Watcher',tagline:'Shared browsing',mark:'FW',preferences:{...appearanceFactory}},personalAppearance=null,appearanceDraft=null,editingServer=false;
+try{personalAppearance=JSON.parse(localStorage.getItem('fw-appearance-v1')||'null')}catch(e){}
+const validColor=v=>typeof v==='string'&&/^#[0-9a-f]{6}$/i.test(v);
+function cleanAppearance(p){
+ p=p&&typeof p==='object'?p:{};
+ const clamp=(n,lo,hi,fallback)=>Number.isFinite(Number(n))?Math.round(Math.max(lo,Math.min(hi,Number(n)))):fallback;
+ return {theme:(Object.hasOwn(palettes,p.theme)||p.theme==='system')?p.theme:'original',accent:validColor(p.accent)?p.accent:null,background:validColor(p.background)?p.background:null,panel:validColor(p.panel)?p.panel:null,font:clamp(p.font??14,12,20,14),density:p.density==='compact'?'compact':'comfortable',sidebar:clamp(p.sidebar??320,260,480,320)};
+}
+function currentAppearance(){return cleanAppearance(personalAppearance||serverAppearance.preferences)}
+function rgb(h){return [1,3,5].map(i=>parseInt(h.slice(i,i+2),16))}
+function lum(h){return rgb(h).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4}).reduce((n,x,i)=>n+x*[.2126,.7152,.0722][i],0)}
+function contrast(a,b){const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)}
+function readable(h){return contrast(h,'#ffffff')>=contrast(h,'#111111')?'#ffffff':'#111111'}
+function blend(a,b,t){return '#'+rgb(a).map((v,i)=>Math.round(v*(1-t)+rgb(b)[i]*t).toString(16).padStart(2,'0')).join('')}
+function mutedFor(bg,fg){for(let t=.70;t<=1.001;t+=.05){const col=blend(bg,fg,Math.min(1,t));if(contrast(col,bg)>=4.5)return col}return fg}
+function resolveAppearance(p){
+ const base=palettes[p.theme==='system'?(systemTheme.matches?'original':'light'):p.theme]||palettes.original;
+ return {bg:p.background||base[1],panel:p.panel||base[2],accent:p.accent||base[3]};
+}
+function applyAppearance(p){
+ p=cleanAppearance(p);const {bg,panel,accent}=resolveAppearance(p);
+ const fg=readable(panel),bgfg=readable(bg),field=blend(panel,fg,.045),raised=blend(panel,fg,.09),button=blend(panel,fg,.14);
+ const style=document.documentElement.style;
+ const vars={bg,panel,accent,text:fg,muted:mutedFor(panel,fg),'page-text':bgfg,'page-muted':mutedFor(bg,bgfg),field,raised,button,'button-hover':blend(panel,fg,.22),line:blend(panel,fg,.23),'accent-text':readable(accent),'accent-label':contrast(accent,panel)>=4.5?accent:fg,'sidebar-width':p.sidebar+'px','ui-font':p.font+'px','ui-small':Math.max(11,p.font-2)+'px','ui-tiny':Math.max(10,p.font-3)+'px'};
+ for(const [k,v] of Object.entries(vars))style.setProperty('--'+k,v);
+ style.colorScheme=lum(panel)>.45?'light':'dark';
+ document.documentElement.dataset.density=p.density;
+}
+function applyBrand(config){
+ $('brandName').textContent=config.name||'Fly Watcher';$('brandTagline').textContent=config.tagline||'';$('brandMark').textContent=config.mark||'';
+ $('brandMark').hidden=!config.mark;$('dashboardTitle').textContent=(config.name||'Fly Watcher')+' control centre';document.title=(config.name||'Fly Watcher')+' administration';
+}
+
+async function loadDashboardAppearance(){
+ try{const r=await fetch('/appearance',{cache:'no-store'});if(r.ok)serverAppearance=await r.json()}catch(e){}
+ try{personalAppearance=JSON.parse(localStorage.getItem('fw-appearance-v1')||'null')}catch(e){personalAppearance=null}
+ applyAppearance(currentAppearance());applyBrand(serverAppearance);
+}
+applyAppearance(currentAppearance());applyBrand(serverAppearance);loadDashboardAppearance();
+systemTheme.addEventListener('change',()=>applyAppearance(currentAppearance()));
+window.addEventListener('storage',e=>{if(e.key==='fw-appearance-v1'||e.key===null)loadDashboardAppearance()});
+window.addEventListener('focus',loadDashboardAppearance);
+setInterval(loadDashboardAppearance,60000);
+
 let token='',report=null,loading=false,acting=false,limitsDirty=false,renderKey='',pending=null;
 function notice(s){$('notice').textContent=s}
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
