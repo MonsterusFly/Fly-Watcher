@@ -22,7 +22,10 @@ CATALOG = {
     "adblock": {"firefox": ("uBlock Origin","ublock-origin","uBlock0@raymondhill.net"), "chromium": ("uBlock Origin Lite","ddkjiahejlhfcafbddmgiahcphecmpfh")},
     "darkreader": {"firefox": ("Dark Reader","darkreader","addon@darkreader.org"), "chromium": ("Dark Reader","eimadpbcbfnmbkopoojfekhnkhdbieeh")},
 }
+CATALOG["privacybadger"]={"firefox":("Privacy Badger","privacy-badger17","jid1-MnnxcxisBPnSXQ@jetpack"),"chromium":("Privacy Badger","pkehgijcmpdhfbdbbnkijodmdjhbjlgp")}
 LIMIT=64*1024*1024
+import threading
+_progress=threading.local()
 def catalogue(kind):
     return [{"key":k,"name":v[kind][0]} for k,v in CATALOG.items() if kind in v]
 
@@ -53,7 +56,17 @@ def download(url, hosts):
     if not allowed(url): raise ValueError("Unexpected download host")
     req=urllib.request.Request(url,headers={"User-Agent":"FlyWatcher/0.1 extension manager"})
     with urllib.request.build_opener(Redirect()).open(req,timeout=12) as r:
-        payload=r.read(LIMIT+1)
+        total=int(r.headers.get("Content-Length") or 0)
+        chunks=[]; received=0
+        while True:
+            chunk=r.read(65536)
+            if not chunk: break
+            received+=len(chunk)
+            if received>LIMIT: raise ValueError("Package exceeds size limit")
+            chunks.append(chunk)
+            callback=getattr(_progress,"callback",None)
+            if callback: callback(received,total)
+        payload=b"".join(chunks)
     if len(payload)>LIMIT: raise ValueError("Package exceeds size limit")
     return payload
 
