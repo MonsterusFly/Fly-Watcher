@@ -199,9 +199,9 @@ class Runtime:
             d = display.Display(self.display)
             try:
                 xtest.fake_input(d, X.MotionNotify, x=x, y=y)
-                if body.kind != "move":
+                if body.kind != "move" and (body.kind != "scroll" or body.delta != 0):
                     button = body.button if body.kind == "click" else (4 if body.delta<0 else 5)
-                    for _ in range(1 if body.kind == "click" else 3):
+                    for _ in range(1 if body.kind == "click" else body.scroll_steps):
                         xtest.fake_input(d, X.ButtonPress, button)
                         xtest.fake_input(d, X.ButtonRelease, button)
                 d.sync()
