@@ -46,7 +46,7 @@ jobs:
           root=$(mktemp -d)
           trap 'docker rm -f fw-rc-test >/dev/null 2>&1 || true; sudo rm -rf "$root"' EXIT
           sudo install -d -m 0700 -o 10001 -g 10001 "$root/data"
-          docker run -d --name fw-rc-test --init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true -v "$root/data:/data" -p 127.0.0.1:18791:8790 fly-watcher:test
+          docker run -d --name fw-rc-test --restart unless-stopped --init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true -v "$root/data:/data" -p 127.0.0.1:18791:8790 fly-watcher:test
           ready() {
             for i in $(seq 1 60); do
               if curl -fsS http://127.0.0.1:18791/health >/dev/null; then return; fi
@@ -59,8 +59,6 @@ jobs:
           export FW_TEST_CODE=$(docker exec fw-rc-test cat /data/setup-code)
           echo "::add-mask::$FW_TEST_CODE"
           python3 test_release_api.py create
-          docker restart fw-rc-test
-          ready
           python3 test_release_api.py verify
           docker exec fw-rc-test pactl info
       - name: Install manifest conversion tool
