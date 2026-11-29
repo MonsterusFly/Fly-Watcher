@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>Fly-Watcher</Name>
-  <Repository>ghcr.io/monsterusfly/fly-watcher:0.1.0-dev.6.1</Repository>
+  <Repository>ghcr.io/monsterusfly/fly-watcher:unraid</Repository>
   <Network>host</Network>
   <Shell>sh</Shell>
   <Support>https://github.com/MonsterusFly/Fly-Watcher/issues</Support>
@@ -11,7 +11,7 @@
   <Overview>Single-container Fly Watcher with integrated TURN. Install once, configure through the web interface. Existing data must be migrated explicitly. Trusted LAN or VPN only unless HTTPS is configured.</Overview>
   <Category>MediaApp:Video Tools:</Category>
   <ExtraParams>--init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true</ExtraParams>
-  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/fly-watcher-data" Mode="rw" Description="Persistent data directory, writable by UID 10001" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/fly-watcher-data</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/fly-watcher-data" Mode="rw" Description="Persistent data directory. Run the included appdata preparation command once before first install. UID 10001 must have write access." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/fly-watcher-data</Config>
   <Config Name="Initial administrator password (optional)" Target="SUPER_ADMIN_PASSWORD" Default="" Mode="" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
   <Config Name="Intel GPU (optional)" Target="/dev/dri" Default="" Mode="" Type="Device" Display="advanced" Required="false" Mask="false"></Config>
 </Container>
