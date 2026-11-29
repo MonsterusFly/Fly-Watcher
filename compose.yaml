@@ -1,7 +1,7 @@
 services:
   fly-watcher:
     build: .
-    image: fly-watcher:0.1.0-dev.5.0
+    image: fly-watcher:0.1.0-dev.5.0.1
     network_mode: host
     environment:
       FW_BIND_HOST: ${FW_BIND_HOST:-0.0.0.0}
@@ -10,6 +10,7 @@ services:
       TURN_PUBLIC_HOST: ${TURN_PUBLIC_HOST:-}
       TURN_LOCAL_HOST: ${TURN_LOCAL_HOST:-192.168.3.21}
       TURN_SECRET: ${TURN_SECRET:-}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-}
       CREATE_PASSWORD: ${CREATE_PASSWORD:?Set CREATE_PASSWORD in .env}
     volumes:
       - watcher-data:/data
