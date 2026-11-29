@@ -205,6 +205,7 @@ async def create(body:Create,request:Request):
     rid=secrets.token_hex(8)
     db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",(rid,body.name,body.browser,digest(body.user_password),digest(body.admin_password)))
     db.execute("INSERT INTO room_settings VALUES(?,?,?,0)",(rid,body.visibility,body.capacity))
+    db.execute("INSERT INTO encoder_preferences VALUES(?,?)",(rid,deployment.network().gpu))
     db.execute("INSERT INTO room_extensions VALUES(?,?)",(rid,json.dumps(list(dict.fromkeys(body.extensions)))))
     if not body.user_password: db.execute("INSERT INTO public_rooms VALUES(?)",(rid,))
     db.commit()
