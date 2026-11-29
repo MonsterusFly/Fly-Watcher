@@ -7,6 +7,7 @@ from streaming import ice_servers
 from hardware import detect
 import diagnostics
 import extensions
+import maintenance
 import json
 import asyncio
 from pydantic import BaseModel, Field
@@ -15,13 +16,15 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.4.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.5", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT, browser TEXT, user_hash TEXT, admin_hash TEXT);
+CREATE TABLE IF NOT EXISTS extension_defaults(id INTEGER PRIMARY KEY, selected TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS extension_safe_mode(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS room_extensions(room TEXT PRIMARY KEY, selected TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS public_rooms(room TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS room_settings(room TEXT PRIMARY KEY, visibility TEXT NOT NULL DEFAULT 'listed', capacity INTEGER NOT NULL DEFAULT 8, archived INTEGER NOT NULL DEFAULT 0);
@@ -71,10 +74,16 @@ async def startup():
                 if start<now-60: attempts.pop(key,None)
     app.state.reaper=asyncio.create_task(reaper())
     app.state.monitor=asyncio.create_task(diagnostics.sample(manager))
+    async def check_updates():
+        while True:
+            await asyncio.to_thread(maintenance.check_all)
+            await asyncio.sleep(86400)
+    app.state.extension_checks=asyncio.create_task(check_updates())
 @app.on_event("shutdown")
 async def shutdown():
     app.state.reaper.cancel()
     app.state.monitor.cancel()
+    app.state.extension_checks.cancel()
     await asyncio.gather(app.state.reaper,app.state.monitor,return_exceptions=True)
     for r in list(manager.rooms.values()):
         async with r.lock: await r.stop()
@@ -116,7 +125,15 @@ def occupants(rid):
     now=time.time()
     return [s for s in sessions.values() if s["room"]==rid and s["expires"]>now and s["seen"]>now-30]
 
-ExtensionKey = Literal['adblock','darkreader']
+ExtensionKey = Literal['adblock','darkreader','privacybadger']
+def default_extensions():
+    row=db.execute("SELECT selected FROM extension_defaults WHERE id=1").fetchone()
+    return [k for k in json.loads(row["selected"]) if k in extensions.CATALOG] if row else ["adblock"]
+def safe_mode(rid):
+    return db.execute("SELECT 1 FROM extension_safe_mode WHERE room=?",(rid,)).fetchone() is not None
+def effective_extensions(rid):
+    return [] if safe_mode(rid) else extension_selection(rid)
+
 class Create(BaseModel):
     name: str = Field(min_length=1,max_length=80)
     browser: str
@@ -125,7 +142,7 @@ class Create(BaseModel):
     create_password: str = Field(max_length=128)
     visibility: Literal["listed","unlisted"] = "listed"
     capacity: int = Field(default=8,ge=1,le=8)
-    extensions: list[ExtensionKey] = Field(default_factory=lambda:["adblock"],max_length=2)
+    extensions: list[ExtensionKey] = Field(default_factory=lambda:default_extensions(),max_length=3)
 class Join(BaseModel):
     username: str = Field(min_length=1,max_length=40)
     password: str = Field(default="",max_length=128)
@@ -273,7 +290,7 @@ def extension_selection(rid):
 
 def runtime_for(s):
     r=room(s["room"])
-    try: return manager.get(r["id"],r["browser"],quality(r["id"]),extension_selection(r["id"]))
+    try: return manager.get(r["id"],r["browser"],quality(r["id"]),effective_extensions(r["id"]))
     except RuntimeError as e: raise HTTPException(503,str(e))
 @app.post("/browser/quality")
 async def set_quality(body:Quality,x_session:str|None=Header(None)):
@@ -529,7 +546,7 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
     # Remove the room from service, but keep the profile directory on disk.
     # No filesystem removal is performed by the web application.
     with db:
-        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions"):
+        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat","room_extensions","extension_safe_mode"):
             db.execute(f"DELETE FROM {table} WHERE room=?",(rid,))
         db.execute("DELETE FROM rooms WHERE id=?",(rid,))
     await disconnect_members(rid,lambda t,v:True)
@@ -542,7 +559,7 @@ async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
     return {"ok":True}
 
 class ExtensionSettings(BaseModel):
-    selected: list[ExtensionKey] = Field(max_length=2)
+    selected: list[ExtensionKey] = Field(max_length=3)
 
 @app.get("/room/extensions")
 async def get_extensions(x_session:str|None=Header(None)):
@@ -553,7 +570,7 @@ async def get_extensions(x_session:str|None=Header(None)):
     runtime=manager.rooms.get(rid)
     prepared=dict(runtime.extension_status) if runtime else {}
     report=await asyncio.to_thread(extensions.inspect,r["browser"],data/"profiles"/rid,selected,prepared)
-    return {"catalogue":extensions.catalogue(r["browser"]),"selected":selected,"status":report}
+    return {"catalogue":extensions.catalogue(r["browser"]),"selected":selected,"status":report,"safe_mode":safe_mode(rid),"versions":maintenance.report(r["browser"],data/"profiles"/rid),"job":dict(maintenance.jobs.get(rid,{}))}
 
 @app.post("/room/extensions")
 async def set_extensions(body:ExtensionSettings,x_session:str|None=Header(None)):
@@ -570,9 +587,89 @@ async def set_extensions(body:ExtensionSettings,x_session:str|None=Header(None))
             await runtime.stop()
             db.execute("INSERT OR REPLACE INTO room_extensions VALUES(?,?)",(rid,json.dumps(selected)))
             db.commit()
-            runtime.selected_extensions=selected
+            runtime.selected_extensions=[] if safe_mode(rid) else selected
             runtime.extension_status={}
     else:
         db.execute("INSERT OR REPLACE INTO room_extensions VALUES(?,?)",(rid,json.dumps(selected)))
         db.commit()
     return {"ok":True,"selected":selected}
+
+@app.get("/extension-defaults")
+async def get_defaults():
+    return {"selected":default_extensions()}
+class DefaultsEdit(ExtensionSettings):
+    password: str = Field(max_length=128)
+@app.post("/extension-defaults")
+async def edit_defaults(body:DefaultsEdit,request:Request):
+    rate(request)
+    if not super_password(body.password): raise HTTPException(403,"Server administrator required")
+    db.execute("INSERT OR REPLACE INTO extension_defaults VALUES(1,?)",(json.dumps(list(dict.fromkeys(body.selected))),))
+    db.commit()
+    return {"ok":True}
+
+class MaintenanceRequest(BaseModel):
+    action: Literal["update","reinstall","rollback","clear","backup","restore","safe_on","safe_off","select","report"]
+    key: ExtensionKey | None = None
+    backup: str | None = Field(default=None,max_length=32)
+    selected: list[ExtensionKey] = Field(default_factory=list,max_length=3)
+    password: str = Field(default="",max_length=128)
+
+def maintenance_report(rid):
+    r=room(rid);directory=data/"profiles"/rid
+    return {"catalogue":extensions.catalogue(r["browser"]),"selected":extension_selection(rid),"safe_mode":safe_mode(rid),"versions":maintenance.report(r["browser"],directory),"backups":maintenance.backups(data/"profile-backups"/rid),"job":dict(maintenance.jobs.get(rid,{}))}
+
+async def perform_maintenance(rid,body):
+    r=room(rid)
+    if settings(rid)["archived"]: raise HTTPException(409,"Restore the room first")
+    if body.action=="report": return maintenance_report(rid)
+    if maintenance.jobs.get(rid,{}).get("running"): raise HTTPException(409,"Maintenance already running")
+    if body.action in ("update","reinstall","rollback","clear") and not body.key: raise HTTPException(400,"Select extension")
+    if body.action in ("update","reinstall","rollback") and body.key not in extension_selection(rid): raise HTTPException(400,"Enable extension first")
+    if body.action=="clear" and body.key in extension_selection(rid): raise HTTPException(400,"Deselect extension before clearing cache")
+    directory=data/"profiles"/rid
+    root=data/"profile-backups"/rid
+    job={"running":True,"stage":"Preparing","received":0,"total":0}
+    maintenance.jobs[rid]=job
+    runtime=None
+    try:
+        # Reserve the room runtime even when idle, so new joins cannot race maintenance.
+        runtime=manager.get(rid,r["browser"],quality(rid),effective_extensions(rid))
+        async with runtime.lock:
+            room(rid)
+            await runtime.stop()
+            runtime.last_used=time.monotonic()
+            if body.action in ("update","reinstall","rollback","clear"):
+                await asyncio.to_thread(maintenance.change,r["browser"],directory,body.key,body.action,job)
+            elif body.action=="backup":
+                job["stage"]="Backing up profile"
+                await asyncio.to_thread(maintenance.snapshot,directory,root)
+            elif body.action=="restore":
+                job["stage"]="Restoring profile"
+                await asyncio.to_thread(maintenance.restore,directory,root,body.backup)
+            elif body.action in ("safe_on","safe_off"):
+                if body.action=="safe_on": db.execute("INSERT OR IGNORE INTO extension_safe_mode VALUES(?)",(rid,))
+                else: db.execute("DELETE FROM extension_safe_mode WHERE room=?",(rid,))
+                db.commit()
+            elif body.action=="select":
+                db.execute("INSERT OR REPLACE INTO room_extensions VALUES(?,?)",(rid,json.dumps(list(dict.fromkeys(body.selected)))))
+                db.commit()
+            runtime.selected_extensions=effective_extensions(rid)
+            runtime.extension_status={}
+        job["stage"]="Complete"
+    except Exception as e:
+        job["stage"]="Error";job["error"]=str(e)[:180]
+        raise HTTPException(409,job["error"])
+    finally: job["running"]=False
+    return maintenance_report(rid)
+
+@app.post("/room/maintenance")
+async def room_maintenance(body:MaintenanceRequest,x_session:str|None=Header(None)):
+    s=monitor_admin(x_session)
+    if body.action in ("backup","restore") and not s.get("super_admin"): raise HTTPException(403,"Super administrator required for profile recovery")
+    return await perform_maintenance(s["room"],body)
+
+@app.post("/rooms/{rid}/maintenance")
+async def lobby_maintenance(rid:str,body:MaintenanceRequest,request:Request):
+    rate(request)
+    if not super_password(body.password): raise HTTPException(403,"Server administrator required")
+    return await perform_maintenance(rid,body)
