@@ -8,6 +8,7 @@ from aiortc.codecs.h264 import H264Encoder
 
 log = logging.getLogger("uvicorn.error")
 # VAAPI needs hardware frame contexts; do not claim it works with software frames.
+PROBE_RESULTS = {}
 CANDIDATES = ("h264_nvenc", "h264_qsv")
 
 def context(name, width, height, fps, bitrate):
@@ -27,6 +28,7 @@ def context(name, width, height, fps, bitrate):
 @lru_cache(maxsize=1)
 def detect():
     if os.getenv("FW_GPU", "0") != "1":
+        PROBE_RESULTS["status"]="Disabled (FW_GPU not enabled)"
         return ()
     supported = []
     for name in CANDIDATES:
@@ -42,7 +44,9 @@ def detect():
             if not packets:
                 raise RuntimeError("no realtime output")
             supported.append(name)
+            PROBE_RESULTS[name]={'available':True,'packets':len(packets)}
         except Exception as exc:
+            PROBE_RESULTS[name]={"available":False,"error":type(exc).__name__}
             log.warning("GPU probe %s unavailable: %s",name,exc)
     return tuple(supported)
 
