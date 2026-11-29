@@ -94,12 +94,12 @@ def viewer_quality(room, profile):
             "bitrate": min(kbps, room["bitrate"])}
 
 class BoundedAudio(MediaStreamTrack):
-    """Drain the relay continuously; retain at most 120 ms of 20 ms audio frames."""
+    """Drain the relay continuously; retain at most one second of 20 ms audio frames."""
     kind = "audio"
     def __init__(self, source):
         super().__init__()
         self.source = source
-        self.queue = asyncio.Queue(maxsize=6)
+        self.queue = asyncio.Queue(maxsize=50)
         self.dropped = 0
         self.task = None
     async def pump(self):
@@ -279,7 +279,7 @@ class Stream:
             # Establish the sending tracks and shared ICE transport before applying
             # the browser's bundled offer. Gather explicitly on that transport.
             video = ViewerTrack(self.relay.subscribe(self.video.video, buffered=False), settings)
-            audio = ViewerTrack(BoundedAudio(self.relay.subscribe(self.audio.audio, buffered=False)))
+            audio = ViewerTrack(BoundedAudio(self.relay.subscribe(self.audio.audio, buffered=True)))
             self.tracks[pc] = [video, audio]
             vt = pc.addTransceiver(video, direction="sendonly")
             if hardware:
