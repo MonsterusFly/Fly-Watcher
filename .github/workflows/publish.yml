@@ -2,7 +2,6 @@ name: Build and publish Fly Watcher
 on:
   push:
     branches: [dev.6.1]
-    tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
