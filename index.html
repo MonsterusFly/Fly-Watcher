@@ -47,7 +47,7 @@ body:has(#watch:not([hidden])) #superDirectory,body:has(#watch:not([hidden])) #a
 @media(max-width:900px){header{flex-wrap:wrap}.headerActions{flex:1 1 auto}#superDirectory .headerAdminPassword{flex:1 1 150px}}
 @media(max-width:550px){.headerActions{justify-content:flex-start;width:100%}#superDirectory{width:100%}#superDirectory .headerAdminPassword{flex:1}#superDirectory input{font-size:16px}}
 #superDirectory,#createSection,#restoreSection{display:none!important}#adminDashboardLink{background:var(--accent);color:var(--accent-text)!important} .roomThumbnail{width:72px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0}#brandWelcome{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:12px}#brandThemeLibrary{width:100%}</style>
-<header><div class="brand"><span id="brandMark">FW</span><div><h1 id="brandName">FLY WATCHER</h1><small id="brandTagline">Shared browsing</small></div></div><div class="headerActions"><form id="superDirectory" hidden><label class="headerAdminPassword"><span class="srOnly">Server administrator password</span><input aria-label="Server administrator password" placeholder="Server admin password" name="password" type="password" required maxlength="128" autocomplete="off"></label><button type="submit" id="adminUnlock">Unlock admin</button><button id="defaultExtensions" type="button" hidden>Default extensions</button><button id="serverAppearanceOpen" type="button" hidden>Server appearance</button><button id="lockDirectory" type="button" hidden>Lock tools</button></form><button id="appearanceOpen" type="button">Appearance</button><a href="/administration" id="adminDashboardLink" style="color:inherit">Admin control centre</a><small>0.1.0-dev.5.8</small></div></header>
+<header><div class="brand"><span id="brandMark">FW</span><div><h1 id="brandName">FLY WATCHER</h1><small id="brandTagline">Shared browsing</small></div></div><div class="headerActions"><form id="superDirectory" hidden><label class="headerAdminPassword"><span class="srOnly">Server administrator password</span><input aria-label="Server administrator password" placeholder="Server admin password" name="password" type="password" required maxlength="128" autocomplete="off"></label><button type="submit" id="adminUnlock">Unlock admin</button><button id="defaultExtensions" type="button" hidden>Default extensions</button><button id="serverAppearanceOpen" type="button" hidden>Server appearance</button><button id="lockDirectory" type="button" hidden>Lock tools</button></form><button id="appearanceOpen" type="button">Appearance</button><a href="/administration" id="adminDashboardLink" style="color:inherit">Admin control centre</a><small>0.1.0-dev.5.9</small></div></header>
 <main><p id="status" role="status"></p>
 <div id="lobby"><section id="joinSection"><small class="eyebrow">SHARED BROWSING</small><h2 id="brandJoinTitle">Join a room</h2><p id="brandWelcome" hidden></p><form id="join"><input id="room" type="hidden"><p id="selectedRoom">Select a room from the directory below.</p><label>Unlisted room ID (optional)<input id="directRoom" pattern="[a-f0-9]{16}" maxlength="16" placeholder="Room ID from invitation"></label><label>Username<input name="username" required maxlength="40"></label><label>Room password or server administrator password<input name="password" type="password" maxlength="128" placeholder="Leave blank for public rooms"></label><button>Join room</button></form></section>
 <section id="createSection" hidden><h2>Create room</h2><form id="create"><label>Room name<input name="name" required maxlength="80"></label><label>Browser<select name="browser"><option value="firefox">Firefox</option><option value="chromium">Chromium</option></select></label><label>User password<input name="user_password" type="password" maxlength="128" placeholder="Optional — blank makes room public"></label><label>Admin password<input name="admin_password" type="password" maxlength="128" required></label><label>Visibility<select name="visibility"><option value="listed">Listed</option><option value="unlisted">Unlisted</option></select></label><label>Viewer capacity<input name="capacity" type="number" min="1" max="8" value="8" required></label><fieldset class="extensionChoices"><legend>Preinstalled extensions</legend><label><input type="checkbox" name="ext_adblock" checked> <span id="createAdblockName">uBlock Origin</span></label><label><input type="checkbox" name="ext_darkreader"> Dark Reader</label><label><input type="checkbox" name="ext_privacybadger"> Privacy Badger</label><p>Installed on first browser startup.</p></fieldset><label>Server administrator password<input name="create_password" type="password" required maxlength="128"></label><button>Create room</button></form></section><section id="roomDirectory"><div class="directoryHead"><h2>Available rooms</h2><button id="reloadRooms" type="button">Refresh</button></div><label class="roomSearchLabel">Find a room<input id="roomSearch" type="search" placeholder="Search by name or browser" autocomplete="off"></label><p id="directoryStatus"></p><div id="roomList" role="list"></div></section><section id="restoreSection" hidden><details><summary>Restore archived room</summary><form id="restoreRoom"><label>Room ID<input name="room_id" required pattern="[a-f0-9]{16}"></label><label>Server administrator password<input name="admin_password" type="password" required maxlength="128"></label><button>Restore</button></form></details></section></div>
@@ -159,6 +159,7 @@ function toggleChat(){chatCollapsed=!chatCollapsed;if(!chatCollapsed)unread=0;lo
 $('chatToggleLocal').onclick=toggleChat;renderChat();
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>sendInput({kind:'key',key:b.dataset.nav}));
 let iceLoading=false;
+let retryCount=0, connectedMs=null, disconnectedTimer=null;
 let peer=null, peerToken='', nextAttempt=0, socket=null, socketReady=false, pendingReply=null;
 let inputQueue=Promise.resolve(), pendingMove=null, moving=false;
 let canInput=false, frameUrl='', frameBusy=false;
@@ -429,7 +430,7 @@ async function frameLoop(){
   try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);setTimeout(frameLoop,200);return}const old=frameUrl;$('preview').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='JPEG fallback / no audio';}}
   catch(e){$('frameStatus').textContent=e.message+' - retrying';}finally{frameBusy=false;}
  }
- setTimeout(frameLoop,200);
+ setTimeout(frameLoop,$('transport').value==='rtc'&&peer?650:200);
 }
 let clipboardBusy=false;
 function updateClipboardPermission(){
@@ -625,15 +626,17 @@ $('frame').onkeydown=e=>{
 $('restart').onclick=async()=>{try{await api('/browser/restart',{});}catch(e){status(e.message)}};
 $('fullscreen').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else $('frame').requestFullscreen().catch(e=>status(e.message))};
 function closeStream(){
+ clearTimeout(disconnectedTimer);disconnectedTimer=null;connectedMs=null;
  resetAdaptive();$('viewerInfo').textContent='';$('streamQuick').textContent='';
  const old=peer;peer=null;peerToken='';if(old)old.close();
  $('live').srcObject=null;$('live').hidden=true;$('preview').hidden=false;
 }
+function streamRetry(){closeStream();nextAttempt=Date.now()+Math.min(15000,1000*2**Math.min(retryCount++,4))+Math.random()*400}
 async function connectStream(){
  if(!token||$('transport').value!=='rtc'||peer||iceLoading||Date.now()<nextAttempt)return;
- const current=token, profile=selectedProfile();let config;
+ const started=performance.now(),current=token, profile=selectedProfile();let config;
  iceLoading=true;
- try{config=await api('/browser/ice')}catch(e){$('rtcStats').textContent='ICE configuration unavailable';nextAttempt=Date.now()+15000;return}finally{iceLoading=false}
+ try{config=await api('/browser/ice')}catch(e){$('rtcStats').textContent='ICE configuration unavailable';nextAttempt=Date.now()+Math.min(15000,1000*2**Math.min(retryCount++,4));return}finally{iceLoading=false}
  if(token!==current||peer||$('transport').value!=='rtc'||profile!==selectedProfile())return;
  const p=new RTCPeerConnection({iceServers:config.iceServers,bundlePolicy:'max-bundle'});
  peer=p;peerToken=current;nextAttempt=Date.now()+90000;
@@ -641,8 +644,8 @@ async function connectStream(){
  p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
  p.oniceconnectionstatechange=()=>{if(peer===p)$('rtcStats').textContent='ICE: '+p.iceConnectionState};
  p.ontrack=e=>{if(peer===p)media.addTrack(e.track)};
- const timer=setTimeout(()=>{if(peer===p&&p.connectionState!=='connected'){closeStream();$('rtcStats').textContent='WebRTC timed out; retrying with JPEG fallback'}},90000);
- p.onconnectionstatechange=()=>{if(peer!==p)return;$('rtcStats').textContent='WebRTC: '+p.connectionState+' / ICE: '+p.iceConnectionState;if(p.connectionState==='connected'){clearTimeout(timer);nextAttempt=Date.now()+5000;$('live').hidden=false;$('preview').hidden=true;$('live').play().catch(()=>{});$('frameStatus').textContent='WebRTC connected';}else if(['failed','closed','disconnected'].includes(p.connectionState)){clearTimeout(timer);closeStream();}};
+ const timer=setTimeout(()=>{if(peer===p&&p.connectionState!=='connected'){streamRetry();$('rtcStats').textContent='WebRTC timed out; retrying with JPEG fallback'}},90000);
+ p.onconnectionstatechange=()=>{if(peer!==p)return;$('rtcStats').textContent='WebRTC: '+p.connectionState+' / ICE: '+p.iceConnectionState;if(p.connectionState==='connected'){clearTimeout(timer);clearTimeout(disconnectedTimer);disconnectedTimer=null;retryCount=0;connectedMs=performance.now()-started;nextAttempt=0;$('live').hidden=false;$('preview').hidden=true;$('live').play().catch(()=>{});$('frameStatus').textContent='WebRTC connected';}else if(p.connectionState==='disconnected'){clearTimeout(disconnectedTimer);disconnectedTimer=setTimeout(()=>{if(peer===p&&p.connectionState==='disconnected')streamRetry()},3500)}else if(['failed','closed'].includes(p.connectionState)){clearTimeout(timer);streamRetry();}};
  try{
   await p.setLocalDescription(await p.createOffer());
   if(p.iceGatheringState!=='complete')await new Promise((resolve,reject)=>{
@@ -656,7 +659,7 @@ async function connectStream(){
   if(!candidates.length)throw Error('Viewing browser supplied no ICE candidates; try another browser or HTTPS');
   const answer=await api('/browser/offer',{sdp:p.localDescription.sdp,type:p.localDescription.type,profile});
   if(peer===p&&token===current){await p.setRemoteDescription({sdp:answer.sdp,type:answer.type});if(answer.quality){const q=answer.quality;$('viewerInfo').textContent='My stream: '+profile+' / '+q.height+'p / '+q.fps+' FPS target / '+(q.bitrate/1000)+' Mbps ceiling';}}
- }catch(e){clearTimeout(timer);if(peer===p){closeStream();$('rtcStats').textContent=e.message+' — JPEG fallback';}}
+ }catch(e){clearTimeout(timer);if(peer===p){streamRetry();$('rtcStats').textContent=e.message+' — JPEG fallback';}}
 }
 function closeSocket(){
  socketReady=false;const old=socket;socket=null;if(old)old.close();
@@ -686,11 +689,13 @@ setInterval(async()=>{
  const p=peer;if(!p||p.connectionState!=='connected')return;
  try{
   const stats=await p.getStats();if(peer!==p)return;
-  let video=null,pair=null,out=[],telemetry={};
-  stats.forEach(s=>{if(s.type==='inbound-rtp'&&(s.kind==='video'||s.mediaType==='video'))video=s;if(s.type==='transport'&&s.selectedCandidatePairId)pair=stats.get(s.selectedCandidatePairId)||pair;});
+  let video=null,audio=null,pair=null,out=[],telemetry={connect_ms:metric(connectedMs)};
+  stats.forEach(s=>{if(s.type==='inbound-rtp'&&(s.kind==='video'||s.mediaType==='video'))video=s;if(s.type==='inbound-rtp'&&(s.kind==='audio'||s.mediaType==='audio'))audio=s;if(s.type==='transport'&&s.selectedCandidatePairId)pair=stats.get(s.selectedCandidatePairId)||pair;});
   if(!pair)stats.forEach(s=>{if(s.type==='candidate-pair'&&s.state==='succeeded'&&s.nominated)pair=s;});
   if(pair){const l=stats.get(pair.localCandidateId),r=stats.get(pair.remoteCandidateId);telemetry.local_path=l?.candidateType??null;telemetry.remote_path=r?.candidateType??null;telemetry.rtt_ms=metric(pair.currentRoundTripTime*1000);if(l&&r)out.push('Path: '+l.candidateType+' / '+r.candidateType);if(pair.currentRoundTripTime!==undefined)out.push(Math.round(pair.currentRoundTripTime*1000)+' ms RTT');}
+  if(audio&&audio.jitterBufferEmittedCount>0)telemetry.audio_buffer_ms=metric(1000*audio.jitterBufferDelay/audio.jitterBufferEmittedCount);
   if(video){
+   telemetry.jitter_ms=metric(video.jitter*1000);telemetry.dropped_frames=metric(video.framesDropped);if(video.jitterBufferEmittedCount>0)telemetry.video_buffer_ms=metric(1000*video.jitterBufferDelay/video.jitterBufferEmittedCount);
    telemetry.fps=metric(video.framesPerSecond);telemetry.width=metric(video.frameWidth);telemetry.height=metric(video.frameHeight);
    out.unshift((video.framesPerSecond||0)+' FPS / '+(video.frameWidth||0)+'x'+(video.frameHeight||0)+' / '+(video.packetsLost||0)+' packets lost');
    const current={id:video.id,bytes:video.bytesReceived,received:video.packetsReceived,lost:video.packetsLost||0,t:video.timestamp};
@@ -699,11 +704,11 @@ setInterval(async()=>{
     if(bytes>=0&&received>=0){const loss=lost/Math.max(1,received+lost);telemetry.bitrate_mbps=metric(Math.round(bytes*8/dt/1000*100)/100);telemetry.loss_percent=metric(Math.round(loss*1000)/10);out.push((bytes*8/dt/1000).toFixed(2)+' Mbps video');out.push((loss*100).toFixed(1)+'% recent loss');
      if($('viewerQuality').value==='auto'&&received+lost>0){
       const rtt=pair?.currentRoundTripTime;
-      const bad=loss>0.05||(rtt!==undefined&&rtt>0.45);
-      const good=loss<0.01&&rtt!==undefined&&rtt<0.18;
+      const bad=loss>0.04||(rtt!==undefined&&rtt>0.45)||(telemetry.video_buffer_ms??0)>250;
+      const good=loss<0.01&&rtt!==undefined&&rtt<0.18&&(telemetry.video_buffer_ms??0)<120;
       badSamples=bad?badSamples+1:0;goodSamples=good?goodSamples+1:0;
       let next=autoLevel;
-      if(badSamples>=3&&Date.now()-lastChange>30000)next=Math.max(0,autoLevel-1);
+      if(badSamples>=3&&Date.now()-lastChange>20000)next=Math.max(0,autoLevel-1);
       else if(goodSamples>=30&&Date.now()-lastChange>120000)next=Math.min(3,autoLevel+1);
       if(next!==autoLevel){autoLevel=next;lastChange=Date.now();closeStream();nextAttempt=0;return;}
      }
