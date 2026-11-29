@@ -35,6 +35,8 @@ class Runtime:
         self.sink_module = None
         self.env["PULSE_SINK"] = self.sink
         self.stream = Stream(self)
+        self.input_display = None
+        self.startup_ms = None
 
     @property
     def dimensions(self):
@@ -71,6 +73,10 @@ class Runtime:
 
     async def stop(self):
         await self.stream.close()
+        if self.input_display is not None:
+            try: self.input_display.close()
+            except Exception: pass
+            self.input_display=None
         await self.stop_process(self.browser)
         await self.stop_process(self.wm)
         await self.stop_process(self.x)
@@ -123,6 +129,7 @@ class Runtime:
         if self.sink_module is None:
             self.sink_module = (await self.command("pactl", "load-module", "module-null-sink", "sink_name="+self.sink, "rate=48000", "channels=2")).decode().strip()
         if self.browser is None or self.browser.returncode is not None:
+            started=time.perf_counter()
             profile = str(browser_management.launch_profile(self))
             Path(profile).mkdir(exist_ok=True)
             config=self.browser_settings
@@ -151,7 +158,7 @@ class Runtime:
                     log.warning('Extension preparation failed: %s',type(exc).__name__)
             self.browser = await self.spawn(*args)
             log.info("Started %s for room %s", self.kind, self.rid)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(.25)
             if self.browser.returncode is not None:
                 raise RuntimeError("Browser exited; inspect container logs")
             try:
@@ -159,6 +166,7 @@ class Runtime:
                 if self.kind == "firefox": await self.command("xdotool", "key", "alt+F10")
             except RuntimeError:
                 pass
+            self.startup_ms=round((time.perf_counter()-started)*1000,1)
 
     async def capture(self):
         async with self.lock:
@@ -213,7 +221,8 @@ class Runtime:
             WIDTH, HEIGHT = self.dimensions
             x = min(WIDTH-1, max(0, round(body.x*(WIDTH-1))))
             y = min(HEIGHT-1, max(0, round(body.y*(HEIGHT-1))))
-            d = display.Display(self.display)
+            if self.input_display is None: self.input_display=display.Display(self.display)
+            d = self.input_display
             try:
                 xtest.fake_input(d, X.MotionNotify, x=x, y=y)
                 if body.kind != "move" and (body.kind != "scroll" or body.delta != 0):
@@ -222,8 +231,11 @@ class Runtime:
                         xtest.fake_input(d, X.ButtonPress, button)
                         xtest.fake_input(d, X.ButtonRelease, button)
                 d.sync()
-            finally:
-                d.close()
+            except Exception:
+                try: d.close()
+                except Exception: pass
+                self.input_display=None
+                raise
         elif body.kind == "key":
             key = re.sub(r"Backspace$", "BackSpace", body.key)
             if not re.fullmatch(r"(?:(?:ctrl|alt|shift)\+){0,2}(?:[A-Za-z0-9]|BackSpace|Return|Tab|Escape|Delete|Home|End|Left|Right|Up|Down|Page_Up|Page_Down|space)", key):
