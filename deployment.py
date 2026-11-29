@@ -58,7 +58,9 @@ def save(d):
     atomic(FILE,json.dumps(d,indent=2))
 
 def initialize(digest):
-    if FILE.exists(): return
+    if FILE.exists():
+        if setup_required() and not CODE.exists(): atomic(CODE,secrets.token_urlsafe(24))
+        return
     old=os.getenv("SUPER_ADMIN_PASSWORD","")
     n=Network(enabled=bool(os.getenv("TURN_PUBLIC_HOST") and os.getenv("TURN_PUBLIC_IP") and os.getenv("TURN_SECRET")),local_ip=os.getenv("TURN_LOCAL_HOST",""),public_host=os.getenv("TURN_PUBLIC_HOST",""),public_ip=os.getenv("TURN_PUBLIC_IP",""))
     d={"network":n.model_dump(),"secret":os.getenv("TURN_SECRET") or secrets.token_hex(32),"admin_hash":digest(old) if old else ""}
@@ -93,7 +95,7 @@ def render(n,secret):
     # Peer ACL retains the tested local server exception. No TCP relay, CLI or TLS listener.
     lines=["no-cli","no-tls","no-dtls","fingerprint","use-auth-secret","static-auth-secret="+secret,"realm=fly-watcher",
            "listening-ip="+n.local_ip,"relay-ip="+n.local_ip,"external-ip="+n.public_ip+"/"+n.local_ip,
-           "listening-port="+str(n.port),"min-port="+str(n.relay_min),"max-port="+str(n.relay_max),"no-tcp-relay","no-multicast-peers","user-quota=4","total-quota=32","max-bps=1000000","log-file=stdout","no-stdout-log","pidfile=/tmp/fw-runtime/turnserver.pid"]
+           "listening-port="+str(n.port),"min-port="+str(n.relay_min),"max-port="+str(n.relay_max),"no-tcp-relay","no-multicast-peers","user-quota=4","total-quota=32","max-bps=1000000","log-file=stdout","pidfile=/tmp/fw-runtime/turnserver.pid"]
     # Preserve prior ACLs; local exception needed for direct server-side ICE.
     for ip in ("0.0.0.0-0.255.255.255","10.0.0.0-10.255.255.255","127.0.0.0-127.255.255.255","169.254.0.0-169.254.255.255","172.16.0.0-172.31.255.255","192.168.0.0-192.168.255.255","100.64.0.0-100.127.255.255","224.0.0.0-255.255.255.255"):
         lines.append("denied-peer-ip="+ip)
@@ -119,7 +121,7 @@ async def start():
         secret=load()["secret"]
         if not re.fullmatch(r"[A-Za-z0-9_+/=.-]{16,256}",secret): raise ValueError("Imported TURN secret is invalid; rotate credentials")
         atomic(CONFIG,render(n,secret))
-        process=await asyncio.create_subprocess_exec("turnserver","-c",str(CONFIG),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+        process=await asyncio.create_subprocess_exec("turnserver","-c",str(CONFIG),stdout=None,stderr=None)
         await asyncio.sleep(.6)
         if process.returncode is not None: raise RuntimeError("TURN exited during startup; check ports and address")
         status.update(state="running",error=None)
@@ -151,6 +153,27 @@ async def apply(n,rotate=False):
 
 async def shutdown():
     async with lock: await stop()
+
+async def control(action):
+    global stopping,next_start
+    async with lock:
+        if action=="stop":
+            stopping=True
+            await stop()
+            status["state"]="stopped"
+        else:
+            stopping=False;next_start=0
+            await stop()
+            await start()
+
+async def test_turn():
+    n=network()
+    if status["state"]!="running": return {"ok":False,"detail":"TURN is not running"}
+    try:
+        reader,writer=await asyncio.wait_for(asyncio.open_connection(n.local_ip,n.port),3)
+        writer.close();await writer.wait_closed()
+        return {"ok":True,"detail":"Local TCP listener reachable; public UDP relay requires a remote playback test."}
+    except (OSError,asyncio.TimeoutError): return {"ok":False,"detail":"Local TCP listener unreachable"}
 
 def health():
     n=network()
