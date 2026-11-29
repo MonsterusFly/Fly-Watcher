@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.6.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.6.1.1", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -1279,3 +1279,7 @@ async def deployment_service(body:ServiceAction,x_admin:str|None=Header(None)):
     await deployment.control(body.action)
     administration.event("TURN service "+body.action)
     return await asyncio.to_thread(deployment.health)
+
+@app.get("/version")
+async def build_version():
+    return {"version":app.version,"revision":os.getenv("FW_BUILD_SHA","local"),"channel":"unraid"}
