@@ -100,7 +100,7 @@ class BoundedAudio(MediaStreamTrack):
         self.source = source
         self.queue = asyncio.Queue(maxsize=6)
         self.dropped = 0
-        self.task = asyncio.create_task(self.pump())
+        self.task = None
     async def pump(self):
         try:
             while True:
@@ -116,12 +116,13 @@ class BoundedAudio(MediaStreamTrack):
             self.queue.put_nowait(None)
     async def recv(self):
         from aiortc.mediastreams import MediaStreamError
+        if self.task is None: self.task=asyncio.create_task(self.pump())
         frame = await self.queue.get()
         if frame is None: raise MediaStreamError
         return frame
     def stop(self):
         super().stop()
-        self.task.cancel()
+        if self.task: self.task.cancel()
         self.source.stop()
 
 class ViewerTrack(MediaStreamTrack):
@@ -206,7 +207,7 @@ class Stream:
             self.capture_ms.append((time.perf_counter()-started)*1000)
             if not self.video.video or not self.audio.audio:
                 raise RuntimeError("Capture source unavailable")
-        except Exception:
+        except BaseException:
             self.stop_sources()
             raise
 
