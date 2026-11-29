@@ -8,7 +8,7 @@ from pathlib import Path
 from collections import deque
 from hardware import detect
 
-VERSION = "0.1.0-dev.5.5"
+VERSION = "0.1.0-dev.5.3"
 history = deque(maxlen=60)
 latest = {}
 previous = None
