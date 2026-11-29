@@ -1,0 +1,50 @@
+name: Build and publish Fly Watcher
+on:
+  push:
+    branches: [dev.6.1]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: fly-watcher-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build candidate
+        run: docker buildx build --platform linux/amd64 --load -t fly-watcher:test .
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name fw-smoke --init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true -p 127.0.0.1:18790:8790 fly-watcher:test
+          trap 'docker logs fw-smoke; docker rm -f fw-smoke' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18790/health; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18790/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ok"'
+          curl -fsS http://127.0.0.1:18790/setup/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["required"] is True'
+          docker exec fw-smoke test -s /data/setup-code
+          docker exec fw-smoke turnserver --version
+          curl -fsS http://127.0.0.1:18790/administration >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/administration/state)" = 401
+      - name: Publish tested image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version=$(tr -d '\r\n' < VERSION)
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag fly-watcher:test "$image:$version"
+          docker tag fly-watcher:test "$image:sha-$GITHUB_SHA"
+          docker push "$image:$version"
+          docker push "$image:sha-$GITHUB_SHA"
+          echo "Published $image:$version and $image:sha-$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
