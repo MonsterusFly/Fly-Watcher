@@ -1,6 +1,6 @@
-import os, secrets, sqlite3, hashlib, hmac, time, re
+import os, secrets, sqlite3, hashlib, hmac, time, re, signal
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Header, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Header, Request, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.responses import FileResponse, Response
 from browser import Manager
 from streaming import ice_servers
@@ -177,7 +177,7 @@ class Control(BaseModel):
 @app.get("/")
 async def index(): return FileResponse(Path(__file__).with_name("index.html"))
 @app.get("/health")
-async def health(): return {"status":"ok","streaming":True,"turn":deployment.status["state"],"setup_required":deployment.setup_required()}
+async def health(): return {"status":"ok","boot_id":boot_id,"streaming":True,"turn":deployment.status["state"],"setup_required":deployment.setup_required()}
 @app.get("/rooms")
 async def rooms():
     return directory(False)
@@ -1293,6 +1293,8 @@ async def build_version():
 
 # Serialize recovery operations and quiesce live browser processes before copying.
 backup_busy=False
+restore_restarting=False
+boot_id=secrets.token_hex(12)
 backup_lock=asyncio.Lock()
 active_requests=0
 backup_error=""
@@ -1300,6 +1302,8 @@ backup_error=""
 async def recovery_gate(request,call_next):
     global active_requests
     path=request.url.path
+    if restore_restarting and path not in ("/health","/version"):
+        return Response("Restoration restarting",status_code=503,headers={"Retry-After":"5"})
     if path.startswith("/administration/recovery") or path in ("/health","/version"):
         return await call_next(request)
     if backup_busy:
@@ -1355,6 +1359,7 @@ class BackupSchedule(BaseModel):
 class BackupChoice(BaseModel):
     id: str=Field(pattern=r"^[a-f0-9]{32}$")
     confirm: str=Field(default="",max_length=30)
+    auto_restart: bool=True
 
 @app.get("/administration/recovery")
 async def recovery_state(x_admin:str|None=Header(None)):
@@ -1395,9 +1400,15 @@ async def recovery_delete(body:BackupChoice,x_admin:str|None=Header(None)):
     try: recovery.path_for(data,body.id).unlink()
     except ValueError as e: raise HTTPException(404,str(e))
     return {"ok":True}
+async def restart_after_restore():
+    await asyncio.sleep(1)
+    os.kill(os.getpid(),signal.SIGTERM)
+
 @app.post("/administration/recovery/restore")
-async def recovery_restore(body:BackupChoice,x_admin:str|None=Header(None)):
+async def recovery_restore(body:BackupChoice,background_tasks:BackgroundTasks,x_admin:str|None=Header(None)):
+    global restore_restarting,backup_busy
     dashboard_auth(x_admin)
+    if restore_restarting or (recovery.vault(data)/"pending.json").exists(): raise HTTPException(409,"Restore already pending")
     if body.confirm!="RESTORE": raise HTTPException(400,"Type RESTORE to confirm")
     def prepare():
         recovery.verify(recovery.path_for(data,body.id))
@@ -1405,7 +1416,15 @@ async def recovery_restore(body:BackupChoice,x_admin:str|None=Header(None)):
         recovery.stage_restore(data,body.id)
         return {"snapshot":snapshot["id"],"restart_required":True}
     result=await backup_operation(prepare)
-    administration.event("Recovery staged; container restart required")
+    administration.event("Recovery staged; container restart "+("requested" if body.auto_restart else "required"))
+    if body.auto_restart:
+        # Docker restart policy must be enabled. Respond before requesting graceful shutdown.
+        restore_restarting=True
+        backup_busy=True
+        result.update(auto_restart=True,boot_id=boot_id)
+        background_tasks.add_task(restart_after_restore)
+    else:
+        result["auto_restart"]=False
     return result
 @app.post("/administration/recovery/cancel")
 async def recovery_cancel(x_admin:str|None=Header(None)):
