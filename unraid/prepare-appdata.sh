@@ -1,19 +1,14 @@
 #!/bin/sh
-# Explicit host-side preparation: no privileged application container.
+# Fresh directory preparation only; never recursively alter existing data.
 set -eu
-dir=/mnt/user/appdata/fly-watcher-data
-[ "$(id -u)" = 0 ] || { echo "Run as root on Unraid"; exit 1; }
-[ ! -L "$dir" ] || { echo "Refusing symlink data directory"; exit 1; }
+dir="${1:-/mnt/user/appdata/fly-watcher-data}"
+case "$dir" in /mnt/user/appdata/fly-watcher-*) ;; *) echo "Use a dedicated /mnt/user/appdata/fly-watcher-* directory"; exit 1;; esac
+case "$dir" in *..*|*/../*|*/./*|*/ ) echo "Invalid path"; exit 1;; esac
+[ "$(dirname "$dir")" = /mnt/user/appdata ] || exit 1
+[ "$(id -u)" = 0 ] || { echo "Run on the Unraid host as root"; exit 1; }
+[ ! -L "$dir" ] || { echo "Refusing symlink directory"; exit 1; }
 if [ -e "$dir" ]; then
-    [ -d "$dir" ] || exit 1
-    echo "Existing directory retained. Stop Fly Watcher before changing ownership."
-    printf 'Repair ownership of %s? Type REPAIR: ' "$dir"
-    read answer
-    [ "$answer" = REPAIR ] || exit 1
-    find "$dir" -xdev ! -type l -exec chown 10001:10001 {} +
-    find "$dir" -xdev -type d -exec chmod u+rwx {} +
-    find "$dir" -xdev -type f -exec chmod u+rw {} +
-else
-    install -d -m 0700 -o 10001 -g 10001 "$dir"
+    [ -d "$dir" ] && [ -z "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit)" ] || { echo "Refusing existing nonempty appdata; stop service and review offline backup before manual repair"; exit 1; }
 fi
-echo "Appdata prepared: $dir"
+install -d -m 0700 -o 10001 -g 10001 "$dir"
+stat -c 'Prepared %n owner=%u:%g mode=%a' "$dir"
