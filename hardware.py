@@ -27,7 +27,7 @@ def context(name, width, height, fps, bitrate):
 
 @lru_cache(maxsize=1)
 def detect():
-    if os.getenv("FW_GPU", "0") != "1":
+    if os.getenv("FW_GPU", "0") != "1" and not os.path.exists("/dev/dri/renderD128") and not os.path.exists("/dev/nvidia0"):
         PROBE_RESULTS["status"]="Disabled (FW_GPU not enabled)"
         return ()
     supported = []
