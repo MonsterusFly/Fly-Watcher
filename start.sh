@@ -6,8 +6,8 @@ export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
 mkdir -p "$PULSE_RUNTIME_PATH"
 chmod 700 "$XDG_RUNTIME_DIR" "$PULSE_RUNTIME_PATH"
-if ! test -w "${DATA_DIR:-/data}"; then
-    echo "ERROR: /data must be writable by UID 10001" >&2
+if ! test -w "${DATA_DIR:-/data}" || ! test -x "${DATA_DIR:-/data}" || { test -e "${DATA_DIR:-/data}/rooms.db" && ! test -w "${DATA_DIR:-/data}/rooms.db"; }; then
+    echo "ERROR: /data and rooms.db must be writable by UID 10001. Stop the container and run unraid/prepare-appdata.sh on its host data directory." >&2
     exit 1
 fi
 if ! pactl info >/dev/null 2>&1; then
