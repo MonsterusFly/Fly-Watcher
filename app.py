@@ -240,7 +240,10 @@ async def chat(body:Chat,x_session:str|None=Header(None)):
 @app.post("/control")
 async def control(body:Control,x_session:str|None=Header(None)):
     s=authenticate(x_session)
+    s["seen"]=time.time()
     c=state(s["room"])
+    if c["owner"] is not None and not any(v["room"]==s["room"] and v["id"]==c["owner"] and v["expires"]>time.time() and v["seen"]>time.time()-30 for v in sessions.values()):
+        c["owner"]=None
     action=body.action
     if action=="take" and (s["admin"] or (not c["locked"] and c["owner"] in (None,s["id"]))):
         c["owner"]=s["id"]
@@ -255,8 +258,11 @@ async def control(body:Control,x_session:str|None=Header(None)):
             if not any(v["id"]==body.target and v["room"]==s["room"] and v["seen"]>time.time()-15 for v in sessions.values()):
                 raise HTTPException(400,"Participant unavailable")
             c.update(owner=body.target,locked=False,shared=False)
-    else: raise HTTPException(403,"Control denied")
-    return c
+    else:
+        if action=="take":
+            raise HTTPException(403,"Room control is locked by an administrator" if c["locked"] else "Another viewer has control. Ask them to release it or ask an administrator.")
+        raise HTTPException(403,"Control denied")
+    return {**c,"me":s["id"],"can_input":allowed(s)}
 @app.post("/leave")
 async def leave(x_session:str|None=Header(None)):
     s=authenticate(x_session)
