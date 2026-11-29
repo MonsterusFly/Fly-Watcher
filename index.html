@@ -704,13 +704,13 @@ setInterval(async()=>{
     if(bytes>=0&&received>=0){const loss=lost/Math.max(1,received+lost);telemetry.bitrate_mbps=metric(Math.round(bytes*8/dt/1000*100)/100);telemetry.loss_percent=metric(Math.round(loss*1000)/10);out.push((bytes*8/dt/1000).toFixed(2)+' Mbps video');out.push((loss*100).toFixed(1)+'% recent loss');
      if($('viewerQuality').value==='auto'&&received+lost>0){
       const rtt=pair?.currentRoundTripTime;
-      const bad=loss>0.04||(rtt!==undefined&&rtt>0.45)||(telemetry.video_buffer_ms??0)>250;
+      const bad=loss>0.05||(rtt!==undefined&&rtt>0.45);
       const good=loss<0.01&&rtt!==undefined&&rtt<0.18&&(telemetry.video_buffer_ms??0)<120;
       badSamples=bad?badSamples+1:0;goodSamples=good?goodSamples+1:0;
       let next=autoLevel;
-      if(badSamples>=3&&Date.now()-lastChange>20000)next=Math.max(0,autoLevel-1);
+      if(badSamples>=3&&Date.now()-lastChange>30000)next=Math.max(0,autoLevel-1);
       else if(goodSamples>=30&&Date.now()-lastChange>120000)next=Math.min(3,autoLevel+1);
-      if(next!==autoLevel){autoLevel=next;lastChange=Date.now();closeStream();nextAttempt=0;return;}
+      if(next!==autoLevel){console.info('Fly Watcher adaptive quality change',autoLevel,next);autoLevel=next;lastChange=Date.now();closeStream();nextAttempt=0;return;}
      }
     }
    }
