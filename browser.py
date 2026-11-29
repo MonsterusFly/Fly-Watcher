@@ -9,15 +9,18 @@ from pathlib import Path
 from Xlib import X, display
 from Xlib.ext import xtest
 from streaming import Stream
+import extensions
 
 log = logging.getLogger("uvicorn.error")
 WIDTH, HEIGHT = 1280, 720
 MAX_ROOMS = 4
 
 class Runtime:
-    def __init__(self, rid, kind, directory, number, quality):
+    def __init__(self, rid, kind, directory, number, quality, selected_extensions=None):
         self.rid, self.kind, self.directory = rid, kind, directory
         self.quality = dict(quality)
+        self.selected_extensions = list(selected_extensions or [])
+        self.extension_status = {}
         self.display = f":{number}"
         self.env = dict(os.environ, DISPLAY=self.display, HOME=str(directory))
         self.x = self.browser = self.wm = None
@@ -122,6 +125,13 @@ class Runtime:
                 self.clear_chromium_locks(profile)
                 args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
                         "--disable-gpu", "--ozone-platform=x11", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--no-default-browser-check", "--start-maximized", "--user-data-dir="+profile, "https://example.com"]
+            if self.selected_extensions or (self.directory/'fw-extensions').exists():
+                try:
+                    extra,self.extension_status=await asyncio.to_thread(extensions.prepare,self.kind,self.directory,self.selected_extensions)
+                    args[-1:-1]=extra
+                except Exception as exc:
+                    self.extension_status={k:'Error: '+type(exc).__name__ for k in self.selected_extensions}
+                    log.warning('Extension preparation failed: %s',type(exc).__name__)
             self.browser = await self.spawn(*args)
             log.info("Started %s for room %s", self.kind, self.rid)
             await asyncio.sleep(1.5)
@@ -183,13 +193,13 @@ class Manager:
         self.data = data
         self.rooms = {}
 
-    def get(self, rid, kind, quality):
+    def get(self, rid, kind, quality, selected_extensions=None):
         if rid not in self.rooms:
             if len(self.rooms)>=MAX_ROOMS:
                 raise RuntimeError("Maximum active rooms reached")
             used = {r.display for r in self.rooms.values()}
             number = next(n for n in range(90, 90+MAX_ROOMS) if f":{n}" not in used)
-            self.rooms[rid] = Runtime(rid, kind, self.data / "profiles" / rid, number, quality)
+            self.rooms[rid] = Runtime(rid, kind, self.data / "profiles" / rid, number, quality, selected_extensions)
         return self.rooms[rid]
 
     async def cleanup(self):
