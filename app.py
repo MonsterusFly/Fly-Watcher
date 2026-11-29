@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from starlette.websockets import WebSocketState
 
-app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="Fly Watcher", version="0.1.0-dev.5.0.2", docs_url=None, redoc_url=None)
 data = Path(os.getenv("DATA_DIR", "data"))
 data.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(data / "rooms.db", check_same_thread=False)
@@ -91,7 +91,7 @@ def room(rid):
     return row
 def authenticate(token):
     s = sessions.get(token or "")
-    if not s or s["expires"] < time.time() or settings(s["room"])["archived"]:
+    if not s or s["expires"] < time.time() or not db.execute("SELECT 1 FROM rooms WHERE id=?",(s["room"],)).fetchone() or settings(s["room"])["archived"]:
         raise HTTPException(401,"Session expired")
     return s
 def rate(request):
@@ -497,4 +497,29 @@ async def restore_room(body:RestoreRoom,request:Request):
     if not (matches(body.admin_password,r["admin_hash"]) or super_password(body.admin_password)): raise HTTPException(403,"Invalid administrator password")
     db.execute("UPDATE room_settings SET archived=0 WHERE room=?",(body.room_id,))
     db.commit()
+    return {"ok":True}
+
+class DirectoryDelete(BaseModel):
+    password: str = Field(max_length=128)
+    confirm_name: str = Field(max_length=80)
+
+@app.post("/rooms/{rid}/delete")
+async def directory_delete(rid:str,body:DirectoryDelete,request:Request):
+    rate(request)
+    if not super_password(body.password): raise HTTPException(403,"Invalid server administrator password")
+    r=room(rid)
+    if body.confirm_name!=r["name"]: raise HTTPException(409,"Room name changed; refresh and confirm again")
+    # Remove the room from service, but keep the profile directory on disk.
+    # No filesystem removal is performed by the web application.
+    with db:
+        for table in ("room_settings","public_rooms","quality","encoder_preferences","chat"):
+            db.execute(f"DELETE FROM {table} WHERE room=?",(rid,))
+        db.execute("DELETE FROM rooms WHERE id=?",(rid,))
+    await disconnect_members(rid,lambda t,v:True)
+    runtime=manager.rooms.get(rid)
+    if runtime:
+        async with runtime.lock:
+            await runtime.stop()
+            manager.rooms.pop(rid,None)
+    controls.pop(rid,None)
     return {"ok":True}
