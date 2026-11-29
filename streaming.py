@@ -11,6 +11,7 @@ from aiortc import MediaStreamTrack
 import aiortc.rtcrtpsender as sender_module
 from contextvars import ContextVar
 from hardware import HardwareH264, detect
+import deployment
 from collections import deque
 encoder_mode = ContextVar('encoder_mode', default='cpu')
 encoder_fps = ContextVar('encoder_fps', default=30)
@@ -169,16 +170,14 @@ class ViewerTrack(MediaStreamTrack):
 
 
 def ice_servers(identity, browser=False):
-    public=os.getenv("TURN_PUBLIC_HOST","").strip()
-    secret=os.getenv("TURN_SECRET","").strip()
-    if not public or not secret:
-        return []
+    values=deployment.turn_values()
+    if not values: return []
+    n,secret=values
     username=f"{int(time.time())+86400}:{identity}"
     credential=base64.b64encode(hmac.new(secret.encode(),username.encode(),hashlib.sha1).digest()).decode()
-    # Server uses local TURN listener; remote browser uses public endpoint.
-    host=public if browser else os.getenv("TURN_LOCAL_HOST","192.168.3.21")
-    urls=[f"turn:{host}:3478?transport=udp",f"turn:{host}:3478?transport=tcp"]
-    return [{"urls":[f"stun:{host}:3478"]},{"urls":urls,"username":username,"credential":credential}]
+    host=n.public_host if browser else n.local_ip
+    urls=[f"turn:{host}:{n.port}?transport=udp",f"turn:{host}:{n.port}?transport=tcp"]
+    return [{"urls":[f"stun:{host}:{n.port}"]},{"urls":urls,"username":username,"credential":credential}]
 
 class Stream:
     def __init__(self, runtime):
