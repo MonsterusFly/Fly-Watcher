@@ -39,18 +39,28 @@ jobs:
           curl -fsS http://127.0.0.1:18790/administration >/dev/null
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/administration/state)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/administration/recovery)" = 401
+      - name: Install manifest conversion tool
+        run: sudo apt-get update && sudo apt-get install -y skopeo
       - name: Publish tested image
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          repo="${image#ghcr.io/}"
           version=$(tr -d '\r\n' < VERSION)
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag fly-watcher:test "$image:$version"
-          docker tag fly-watcher:test "$image:sha-$GITHUB_SHA"
-          docker push "$image:$version"
-          docker push "$image:sha-$GITHUB_SHA"
-          docker tag fly-watcher:test "$image:unraid"
-          docker push "$image:unraid"
-          echo "Published $image:$version and $image:sha-$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          media=application/vnd.docker.distribution.manifest.v2+json
+          echo "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --format v2s2 --retry-times 3 docker-daemon:fly-watcher:test "docker://$image:sha-$GITHUB_SHA"
+          token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er '.token')
+          echo "::add-mask::$token"
+          verify() {
+            curl -fsS --retry 3 -H "Authorization: Bearer $token" -H "Accept: $media" "https://ghcr.io/v2/$repo/manifests/$1" | jq -er --arg media "$media" --arg config "$(docker image inspect fly-watcher:test --format '{{.Id}}')" 'select(.mediaType == $media and .config.digest == $config) | .config.digest'
+          }
+          verify "sha-$GITHUB_SHA"
+          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:$version"
+          verify "$version"
+          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:unraid"
+          verify unraid
+          echo "Published verified Docker Schema 2 manifests for $image:$version, :sha-$GITHUB_SHA and :unraid" >> "$GITHUB_STEP_SUMMARY"
