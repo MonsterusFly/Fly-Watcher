@@ -350,7 +350,10 @@ async def frame(x_session:str|None=Header(None)):
     s["seen"]=time.time()
     runtime=runtime_for(s)
     try: jpeg=await runtime.capture()
-    except RuntimeError as e: raise HTTPException(503,str(e))
+    except Exception as e:
+        import logging
+        logging.getLogger("uvicorn.error").exception("Browser frame capture failed")
+        raise HTTPException(503,"Browser capture failed; inspect server logs")
     return Response(jpeg,media_type="image/jpeg",headers={"Cache-Control":"no-store"})
 @app.post("/browser/input")
 async def browser_input(body:BrowserInput,x_session:str|None=Header(None)):
