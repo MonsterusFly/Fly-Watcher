@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fly Watcher administration</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0e14;--panel:#141923;--line:#303949;--accent:#7967ed;--muted:#a4b0c2}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#eef2fa;font:14px system-ui}header,main{padding:16px;max-width:1500px;margin:auto}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1,h2,h3,p{margin:0}h1{font-size:21px}h2{font-size:17px}h3{font-size:14px}small,p,label{color:var(--muted)}a{color:#b9afff}section,article,dialog{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}section{margin-bottom:12px}button,input,select{font:inherit;color:inherit;background:#202b3c;border:1px solid var(--line);padding:9px;border-radius:7px;min-width:0}button{cursor:pointer}button:hover{background:#35445c}button:disabled{opacity:.45;cursor:not-allowed}button.primary{background:var(--accent);color:white}button.danger{background:#713345;color:white}form,label{display:grid;gap:8px}form{margin-top:10px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}.metric{font-size:26px;font-weight:650}.rooms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px}.room{display:grid;gap:10px}.room h3{overflow-wrap:anywhere}.pill{font-size:11px;border:1px solid var(--line);border-radius:99px;padding:4px 8px}.good{color:#91e5bc}.muted{color:var(--muted)}.dangerText{color:#ffabb8}details summary{cursor:pointer;font-weight:600}details[open]>summary{margin-bottom:10px}ul{margin:0;padding-left:18px}#events{max-height:260px;overflow:auto;display:grid;gap:6px}#login{max-width:450px;margin:40px auto}#notice{min-height:24px;white-space:pre-wrap;overflow-wrap:anywhere}dialog{color:inherit;width:min(480px,calc(100% - 24px))}dialog::backdrop{background:#000b}[hidden]{display:none!important}#filters{margin:12px 0}#filters input{flex:1}#storageText{white-space:pre-line}#roomList article .row button{font-size:12px}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #a99bff}progress{width:100%;accent-color:var(--accent)}@media(max-width:600px){header,main{padding:10px}input,select,button{min-height:42px}section,article{padding:12px}}
+</style>
+<header><div><small>SUPER ADMINISTRATION · dev.5.7</small><h1>Fly Watcher control centre</h1></div><div class="row"><a href="/">Return to lobby</a><button id="logout" hidden>Lock dashboard</button></div></header>
+<main><p id="notice" role="status"></p><section id="login"><h2>Server administrator login</h2><form id="loginForm"><label>Password<input id="password" type="password" required maxlength="128" autocomplete="current-password"></label><button class="primary">Unlock dashboard</button></form><p>Dashboard sessions expire after 30 minutes.</p></section>
+<div id="dashboard" hidden><section><div class="row"><h2 class="grow">Server overview</h2><button id="reload">Refresh</button><button id="download">Diagnostics ZIP</button></div><div id="metrics" class="grid"></div><p id="hardware"></p><p id="network"></p></section>
+<section><h2>Server configuration</h2><form id="limitsForm"><label>Maximum active rooms<select id="limit"><option>1</option><option>2</option><option>3</option><option>4</option></select></label><label class="row"><input id="maintenance" type="checkbox"> Maintenance mode — block new non-super-admin joins</label><button>Save configuration</button></form><p>Existing streams are not stopped when the active room limit is lowered.</p></section>
+<section><div class="row"><h2 class="grow">Storage</h2><button id="storage">Measure storage</button></div><p id="storageText">Select Measure storage to scan profile and backup sizes.</p></section>
+<section><details id="createDetails"><summary>Create a room</summary><form id="createForm"><label>Room name<input name="name" required maxlength="80"></label><label>Browser<select name="browser"><option value="firefox">Firefox</option><option value="chromium">Chromium</option></select></label><label>Viewer password (optional)<input name="user_password" type="password" maxlength="128"></label><label>Room administrator password<input name="admin_password" required type="password" maxlength="128"></label><label>Visibility<select name="visibility"><option value="listed">Listed</option><option value="unlisted">Unlisted</option></select></label><label>Capacity<input name="capacity" type="number" min="1" max="8" value="8" required></label><label>Super administrator password<input name="create_password" type="password" required maxlength="128"></label><button class="primary">Create room</button></form></details></section>
+<section><h2>Rooms and connected sessions</h2><div class="row" id="filters"><input id="search" type="search" placeholder="Search rooms"><select id="filter"><option value="all">All rooms</option><option value="running">Running</option><option value="archived">Archived</option><option value="stopped">Stopped</option></select></div><div id="roomList" class="rooms"></div></section>
+<section><h2>Administrative event log</h2><p>Recent dashboard operations only. No raw browser or host logs.</p><input id="eventSearch" type="search" placeholder="Filter events"><div id="events"></div></section></div></main>
+<dialog id="confirmDialog"><form id="confirmForm"><h2 id="confirmTitle">Confirm action</h2><p id="confirmMessage"></p><label id="confirmLabel" hidden>Type room name<input id="confirmValue" maxlength="80"></label><div class="row"><button type="button" id="cancel">Cancel</button><button type="submit" class="danger">Confirm</button></div></form></dialog>
+<script>
+const $=id=>document.getElementById(id);
+let token='',report=null,loading=false,acting=false,limitsDirty=false,renderKey='',pending=null;
+function notice(s){$('notice').textContent=s}
+function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
+function button(text,fn,cls){const b=el('button',text,cls);b.type='button';b.onclick=fn;return b}
+function label(text,node){const l=el('label',text);l.append(node);return l}
+function input(value,type='text'){const n=el('input');n.type=type;n.value=value;return n}
+function select(values,current){const n=el('select');for(const [v,t] of values)n.append(new Option(t,v));n.value=String(current);return n}
+function lock(){token='';report=null;renderKey='';limitsDirty=false;$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=false;$('roomList').replaceChildren();$('events').replaceChildren();$('metrics').replaceChildren();$('hardware').textContent='';$('network').textContent='';$('storageText').textContent='Select Measure storage to scan profile and backup sizes.';$('createForm').reset();if($('confirmDialog').open)$('confirmDialog').close()}
+async function request(path,body,zip=false){
+ const current=token,r=await fetch('/administration/'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Admin':current},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
+ if(r.status===401){lock();throw Error('Dashboard session expired')}
+ if(!r.ok){const e=await r.json().catch(()=>({}));throw Error(typeof e.detail==='string'?e.detail:'Request failed')}
+ return zip?r.blob():r.json();
+}
+$('loginForm').onsubmit=async e=>{e.preventDefault();try{const d=await request('login',{password:$('password').value});token=d.token;$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;await refresh()}catch(e){notice(e.message)}finally{$('password').value=''}};
+$('logout').onclick=async()=>{try{await request('logout',{})}finally{lock();notice('Dashboard locked')}};
+function confirmAction(message,typed=false){
+ if(pending)return Promise.resolve(null);
+ $('confirmMessage').textContent=message;$('confirmLabel').hidden=!typed;$('confirmValue').required=typed;$('confirmValue').value='';
+ $('confirmDialog').showModal();return new Promise(resolve=>pending=resolve);
+}
+$('confirmForm').onsubmit=e=>{e.preventDefault();const done=pending;pending=null;$('confirmDialog').close();if(done)done($('confirmValue').value||true)};
+$('cancel').onclick=()=>$('confirmDialog').close();
+$('confirmDialog').onclose=()=>{if(pending){const done=pending;pending=null;done(null)}};
+const bytes=n=>Number.isFinite(n)?(n/1073741824).toFixed(2)+' GiB':'Unavailable';
+function metric(name,value){const d=el('article');d.append(el('small',name),el('div',String(value),'metric'));return d}
+function render(){
+ if(!report)return;const d=report,s=d.system||{};
+ const active=d.rooms.filter(r=>r.running).length,users=d.rooms.reduce((n,r)=>n+r.users.length,0);
+ $('metrics').replaceChildren(metric('Total rooms',d.rooms.length),metric('Running rooms',active+' / '+d.limits.max_rooms),metric('Connected viewers',users),metric('Process uptime',Math.floor(d.uptime_seconds/3600)+'h '+Math.floor(d.uptime_seconds%3600/60)+'m'),metric('CPU (100% = one core)',s.cpu_percent_one_core==null?'Unavailable':s.cpu_percent_one_core+'%'),metric('Container memory',bytes(s.memory_bytes)),metric('WebRTC peers',s.active_peers??'Unavailable'),metric('GPU utilisation',s.gpu_percent==null?'Unavailable':s.gpu_percent+'%'));
+ $('hardware').textContent='Available hardware encoders: '+(d.hardware.join(', ')||'None detected');
+ $('network').textContent='Network metrics are client-reported; see individual room stream details.';
+ if(!limitsDirty){$('limit').value=String(d.limits.max_rooms);$('maintenance').checked=d.limits.maintenance}
+ renderRooms();renderEvents();
+}
+function renderEvents(){const q=$('eventSearch').value.toLowerCase();$('events').replaceChildren(...(report?.events||[]).filter(e=>e.message.toLowerCase().includes(q)).map(e=>el('p',new Date(e.time*1000).toLocaleString()+' — '+e.message)))}
+function renderRooms(){
+ if(!report)return;const q=$('search').value.toLowerCase(),filter=$('filter').value;
+ const rooms=report.rooms.filter(r=>(r.name+' '+r.browser).toLowerCase().includes(q)&&(filter==='all'||(filter==='running'&&r.running)||(filter==='archived'&&r.archived)||(filter==='stopped'&&r.stopped&&!r.archived)));
+ // Preserve open panels and edits during background polling.
+ const key=JSON.stringify(rooms.map(r=>[r.id,r.name,r.browser,r.archived,r.stopped,r.running,r.capacity,r.visibility,r.users,r.extensions,r.safe_mode,r.backups,r.control]));
+ if(key===renderKey)return;
+ const root=$('roomList');if(root.contains(document.activeElement)&&/INPUT|SELECT/.test(document.activeElement.tagName))return;
+ const open=new Set([...root.querySelectorAll('details[open]')].map(n=>n.dataset.key));root.replaceChildren();renderKey=key;
+ for(const r of rooms){
+ const card=el('article',undefined,'room'),head=el('div',undefined,'row'),title=el('div',undefined,'grow');title.append(el('h3',r.name),el('small',r.browser+' · '+r.users.length+'/'+r.capacity+' viewers · '+r.visibility));head.append(title,el('span',r.archived?'Archived':r.stopped?'Stopped':r.running?'Running':'Idle','pill '+(r.running?'good':'')));card.append(head);
+ const actions=el('div',undefined,'row');
+ if(r.archived){actions.append(button('Restore',()=>act(r,'restore',{},'Restore this room?')))}
+ else{actions.append(button('Start',()=>act(r,'start')),button('Stop',()=>act(r,'stop',{},'Stop browser and disconnect all room sessions?')),button('Restart',()=>act(r,'restart',{},'Restart this browser and reconnect viewers?')),button('Revoke & lock',()=>act(r,'revoke',{},'Revoke shared control and lock this room?')),button('Archive',()=>act(r,'archive',{},'Archive this room? Profiles are retained.',true),'danger'))}
+ actions.append(button('Delete',()=>act(r,'delete',{},'Permanently delete room records? Browser profile remains on disk.',true),'danger'));card.append(actions);
+ const details=(name,id)=>{const d=el('details');d.dataset.key=r.id+id;d.open=open.has(d.dataset.key);d.append(el('summary',name));card.append(d);return d};
+ const edit=details('Room settings','edit'),name=input(r.name),visibility=select([['listed','Listed'],['unlisted','Unlisted']],r.visibility),capacity=input(r.capacity,'number');capacity.min=1;capacity.max=8;edit.append(label('Name',name),label('Visibility',visibility),label('Capacity',capacity),button('Save',()=>act(r,'edit',{name:name.value,visibility:visibility.value,capacity:Number(capacity.value)})));
+ const members=details('Connected sessions ('+r.users.length+')','users');for(const u of r.users){const row=el('div',undefined,'row');row.append(el('span',u.username+(u.super_admin?' (super admin)':u.admin?' (admin)':''),'grow'),button('Disconnect',()=>act(r,'disconnect',{target:u.id},'Disconnect this session?')));members.append(row)}
+ const stream=details('Stream details','stream');stream.append(el('p',r.quality.height+'p · '+r.quality.fps+' FPS · '+r.quality.bitrate+' kbps ceiling · '+r.quality.encoder));const peer=el('pre',JSON.stringify(r.peers,null,2));peer.style.whiteSpace='pre-wrap';peer.style.overflowWrap='anywhere';stream.append(peer);
+ const ext=details('Extensions and recovery','ext');const choices={};for(const k of ['adblock','darkreader','privacybadger']){const box=input('','checkbox');box.checked=r.extensions.includes(k);choices[k]=box;ext.append(label(k,box))}
+ if(!r.archived){ext.append(button('Apply extension selection',()=>act(r,'extensions',{selected:Object.keys(choices).filter(k=>choices[k].checked)},'Apply and restart room browser?')));const k=select(Object.keys(choices).map(k=>[k,k]),'adblock'),row=el('div',undefined,'row');row.append(k);for(const a of ['update','reinstall','rollback','clear'])row.append(button(a,()=>act(r,a,{key:k.value},'Perform extension maintenance?')));ext.append(row,button(r.safe_mode?'Exit troubleshooting':'Troubleshooting mode',()=>act(r,r.safe_mode?'safe_off':'safe_on',{},'Restart browser with changed extension mode?')),button('Create profile backup',()=>act(r,'backup',{},'Stop browser to create a profile snapshot?')))}
+ for(const id of r.backups){const row=el('div',undefined,'row');row.append(el('small',new Date(Number(id.slice(0,13))).toLocaleString(),'grow'));if(!r.archived)row.append(button('Restore',()=>act(r,'restore_backup',{backup:id},'Restore profile snapshot? Current profile is backed up first.',true)));row.append(button('Delete backup',()=>act(r,'delete_backup',{backup:id},'Permanently remove this snapshot?',true),'danger'));ext.append(row)}
+ root.append(card);
+ }
+ if(!rooms.length)root.textContent='No matching rooms.';
+}
+async function refresh(){if(!token||loading||acting)return;loading=true;const current=token;try{const d=await request('state');if(token!==current)return;report=d;render()}catch(e){notice(e.message)}finally{loading=false}}
+async function act(r,action,extra={},message='',typed=false){
+ if(acting||!token)return;const current=token;
+ let answer=true;if(message)answer=await confirmAction(message+(typed?' Type '+r.name+' to confirm.':''),typed);
+ if(!answer||current!==token||acting)return;acting=true;notice('Working: '+action);
+ try{await request('action',{room:r.id,action,...extra,confirm:typed?String(answer):''});notice('Completed: '+action)}catch(e){notice(e.message)}finally{acting=false;renderKey='';await refresh()}
+}
+$('limitsForm').oninput=()=>limitsDirty=true;$('limitsForm').onsubmit=async e=>{e.preventDefault();try{await request('limits',{max_rooms:Number($('limit').value),maintenance:$('maintenance').checked});limitsDirty=false;notice('Configuration saved');await refresh()}catch(e){notice(e.message)}};
+$('createForm').onsubmit=async e=>{e.preventDefault();try{const b=Object.fromEntries(new FormData(e.target));b.capacity=Number(b.capacity);await request('create',b);e.target.reset();notice('Room created');await refresh()}catch(e){notice(e.message)}};
+$('storage').onclick=async()=>{try{const d=await request('storage');$('storageText').textContent='Volume capacity: '+bytes(d.total_bytes)+'\nFree: '+bytes(d.free_bytes)+'\nRoom profiles and caches: '+bytes(d.profiles.bytes)+(d.profiles.partial?' (partial scan)':'')+'\nProfile backups: '+bytes(d.backups.bytes)+(d.backups.partial?' (partial scan)':'')}catch(e){notice(e.message)}};
+$('download').onclick=async()=>{try{const blob=await request('diagnostics',undefined,true),url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download='fly-watcher-server-diagnostics.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(e){notice(e.message)}};
+$('reload').onclick=()=>{renderKey='';refresh()};$('search').oninput=()=>{renderKey='';renderRooms()};$('filter').onchange=()=>{renderKey='';renderRooms()};$('eventSearch').oninput=renderEvents;setInterval(refresh,5000);
+</script></html>
