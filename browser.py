@@ -14,7 +14,7 @@ import browser_management
 
 log = logging.getLogger("uvicorn.error")
 WIDTH, HEIGHT = 1280, 720
-MAX_ROOMS = 4
+MAX_ROOMS = 32
 
 class Runtime:
     def __init__(self, rid, kind, directory, number, quality, selected_extensions=None):
@@ -246,10 +246,11 @@ class Manager:
     def __init__(self, data):
         self.data = data
         self.rooms = {}
+        self.limit = 4
 
     def get(self, rid, kind, quality, selected_extensions=None):
         if rid not in self.rooms:
-            if len(self.rooms)>=MAX_ROOMS:
+            if len(self.rooms)>=self.limit:
                 raise RuntimeError("Maximum active rooms reached")
             used = {r.display for r in self.rooms.values()}
             number = next(n for n in range(90, 90+MAX_ROOMS) if f":{n}" not in used)
