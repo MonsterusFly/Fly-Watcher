@@ -10,6 +10,7 @@ if ! test -w "${DATA_DIR:-/data}" || ! test -x "${DATA_DIR:-/data}" || { test -e
     echo "ERROR: /data and rooms.db must be writable by UID 10001. Stop the container and run unraid/prepare-appdata.sh on its host data directory." >&2
     exit 1
 fi
+python /app/recovery.py
 if ! pactl info >/dev/null 2>&1; then
     rm -f "$PULSE_RUNTIME_PATH/native" "$PULSE_RUNTIME_PATH/pid"
     env -u PULSE_SERVER pulseaudio --daemonize=no --use-pid-file=no --exit-idle-time=-1 --log-target=stderr -n \
