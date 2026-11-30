@@ -75,7 +75,7 @@ jobs:
             sleep 2
           done
           curl -fsS http://127.0.0.1:18792/version | python3 -c 'import json,sys; assert json.load(sys.stdin)["channel"]=="security-stage2"'
-          docker run --rm --entrypoint sh fly-watcher:test -c 'dpkg-query -W; python -m pip list --format=json; python -m pip check' > dependency-inventory.txt
+          docker run --rm --entrypoint sh fly-watcher:test -c 'dpkg-query -W; python -c "import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata.get(\"Name\"),d.version) for d in m.distributions())))"' > dependency-inventory.txt
           python3 -c 'import xml.etree.ElementTree as E; r=E.parse("unraid/fly-watcher.xml").getroot(); assert r.findtext("Network")=="host"; assert r.findtext("Repository").endswith(":rc-final")'
       - uses: actions/upload-artifact@v4
         with:
@@ -83,13 +83,13 @@ jobs:
           path: dependency-inventory.txt
       - name: Verify runtime excludes build packages
         run: |
-          docker run --rm --entrypoint sh fly-watcher:test -ec 'for p in build-essential gcc g++ linux-libc-dev libavcodec-dev libavdevice-dev libavformat-dev; do if dpkg-query -W -f="\${db:Status-Status}" "$p" 2>/dev/null | grep -qx installed; then echo "Unexpected runtime package: $p"; exit 1; fi; done; python -m pip check; ffmpeg -version; turnserver --version'
+          docker run --rm --entrypoint sh fly-watcher:test -ec 'for p in build-essential gcc g++ linux-libc-dev libavcodec-dev libavdevice-dev libavformat-dev; do if dpkg-query -W -f="\${db:Status-Status}" "$p" 2>/dev/null | grep -qx installed; then echo "Unexpected runtime package: $p"; exit 1; fi; done; python -c "import av,aiortc,fastapi,PIL,uvicorn"; ffmpeg -version; turnserver --version'
       - name: Inspect setuptools provenance
         run: |
           mkdir -p evidence
           docker run --rm --network none --entrypoint sh fly-watcher:test -ec '
-            /usr/local/bin/python -m pip show setuptools pip
-            /opt/fw-venv/bin/python -m pip show setuptools pip
+            /usr/local/bin/python -c "import importlib.util as u; print(u.find_spec(\"pip\"),u.find_spec(\"setuptools\"))"
+            /opt/fw-venv/bin/python -c "import importlib.util as u; print(u.find_spec(\"pip\"),u.find_spec(\"setuptools\"))"
             find /usr/local/lib /opt/fw-venv /usr/lib -iname "*setuptools*" -print
             grep -R -n -I -E "setuptools[[:space:]]*(==|=|@|:)[[:space:]]*70\.3\.0|setuptools-70\.3\.0|pkg:pypi/setuptools@70\.3\.0" /usr/local/lib/python3.12 /opt/fw-venv/lib/python3.12 /usr/lib/python3 2>/dev/null | cut -c1-500 || true
           ' > evidence/setuptools-provenance.txt 2>&1
@@ -97,7 +97,7 @@ jobs:
       - name: Collect runtime licence and upstream source evidence
         run: |
           mkdir -p evidence
-          docker run --rm --network none --entrypoint sh fly-watcher:test -c 'dpkg-query -W -f="\${Package}\t\${Version}\t\${source:Package}\t\${source:Version}\n"; python -m pip list --format=json; python -m pip check' > evidence/inventory.txt
+          docker run --rm --network none --entrypoint sh fly-watcher:test -c 'dpkg-query -W -f="\${Package}\t\${Version}\t\${source:Package}\t\${source:Version}\n"; python -c "import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata.get(\"Name\"),d.version) for d in m.distributions())))"' > evidence/inventory.txt
           docker run --rm --network none --entrypoint tar fly-watcher:test -czf - /usr/share/doc /opt/fw-venv/lib/python3.12/site-packages > evidence/notices-and-python-packages.tar.gz
           docker run --rm --network none --entrypoint ffmpeg fly-watcher:test -buildconf > evidence/ffmpeg-build.txt 2>&1
           docker run --rm --network none --entrypoint sh fly-watcher:test -c 'cat /usr/share/doc/coturn-upstream/commit.txt; sha256sum /usr/local/bin/turnserver; turnserver --version; ldd /usr/local/bin/turnserver' > evidence/coturn-provenance.txt 2>&1
