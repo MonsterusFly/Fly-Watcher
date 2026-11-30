@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Fly-Watcher</Name>
+  <Repository>ghcr.io/monsterusfly/fly-watcher:stable</Repository>
+  <Registry>https://ghcr.io</Registry>
+  <Network>host</Network>
+  <Shell>sh</Shell>
+  <Support>https://github.com/MonsterusFly/Fly-Watcher/issues</Support>
+  <Project>https://github.com/MonsterusFly/Fly-Watcher</Project>
+  <Privileged>false</Privileged>
+  <WebUI>http://[IP]:[PORT:8790]/</WebUI>
+  <Overview>Public beta for trusted users; host networking required. Prepare dedicated appdata before install. Automatic restoration requires Docker restart policy. Single-container Fly Watcher with integrated TURN. Install once, configure through the web interface. Existing data must be migrated explicitly. Trusted LAN or VPN only unless HTTPS is configured.</Overview>
+  <Description>Shared Firefox and Chromium browsing with WebRTC audio/video, shared controls, chat and automatic backup recovery. Trusted users only. Chromium sandbox is disabled; rooms are not security boundaries. Use a trusted LAN or VPN and strong credentials. Prepare a fresh appdata directory with UID 10001 before installing. See project documentation.</Description>
+  <Icon>https://raw.githubusercontent.com/MonsterusFly/Unraid-Templates/main/icon.svg</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/MonsterusFly/Unraid-Templates/main/templates/fly-watcher.xml</TemplateURL>
+  <Category>MediaApp:Video Tools:</Category>
+  <ExtraParams>--restart=unless-stopped --init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true</ExtraParams>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/fly-watcher-data" Mode="rw" Description="Persistent data directory. Run the included appdata preparation command once before first install. UID 10001 must have write access." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/fly-watcher-data</Config>
+  <Config Name="Intel GPU (optional)" Target="/dev/dri" Default="" Mode="" Type="Device" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Web port" Target="FW_WEB_PORT" Default="8790" Mode="" Description="Host web listener. If changed, open the new port manually." Type="Variable" Display="advanced" Required="true" Mask="false">8790</Config>
+</Container>
