@@ -1,0 +1,56 @@
+name: Distribution audit (no publication)
+on:
+  push:
+    branches: [release/distribution-audit]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/monsterusfly/fly-watcher:sha-816c363318adc3cc455c2372c1dd4584a7439dd4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull and verify exact candidate
+        run: |
+          docker pull "$IMAGE"
+          test "$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = 816c363318adc3cc455c2372c1dd4584a7439dd4
+          mkdir -p audit
+          docker image inspect "$IMAGE" > audit/image.json
+          docker run --rm --network none --entrypoint sh "$IMAGE" -c 'dpkg-query -W; python -m pip list --format=json; python -m pip check' > audit/inventory.txt
+          docker run --rm --network none --entrypoint tar "$IMAGE" -czf - /usr/share/doc > audit/debian-notices.tar.gz
+          docker run --rm --network none --entrypoint python "$IMAGE" -c 'import importlib.metadata as m,json; print(json.dumps([{"name":d.metadata.get("Name"),"version":d.version,"license":d.metadata.get("License"),"license_expression":d.metadata.get("License-Expression"),"classifiers":d.metadata.get_all("Classifier"),"notice_files":[str(f) for f in (d.files or []) if any(k in str(f).lower() for k in ("license","licence","copyright","notice"))]} for d in m.distributions()],indent=2))' > audit/python-licenses.json
+      - name: Generate SBOM and scan exact image
+        uses: aquasecurity/trivy-action@0.34.1
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: cyclonedx
+          output: audit/sbom.cdx.json
+          exit-code: '0'
+      - name: Vulnerability report
+        uses: aquasecurity/trivy-action@0.34.1
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: json
+          output: audit/vulnerabilities.json
+          scanners: vuln
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '0'
+      - name: Upload evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: distribution-audit
+          path: audit/
+      - name: Block release on high or critical findings
+        run: |
+          python3 - <<'PY'
+          import json
+          d=json.load(open('audit/vulnerabilities.json'))
+          findings=[v for r in d.get('Results',[]) for v in r.get('Vulnerabilities',[]) if v.get('Severity') in ('HIGH','CRITICAL')]
+          print('High/critical findings:',len(findings))
+          for v in findings: print(v.get('VulnerabilityID'),v.get('PkgName'),v.get('InstalledVersion'),v.get('FixedVersion'))
+          if findings: raise SystemExit(1)
+          PY
