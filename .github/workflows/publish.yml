@@ -84,6 +84,16 @@ jobs:
       - name: Verify runtime excludes build packages
         run: |
           docker run --rm --entrypoint sh fly-watcher:test -ec 'for p in build-essential gcc g++ linux-libc-dev libavcodec-dev libavdevice-dev libavformat-dev; do if dpkg-query -W -f="\${db:Status-Status}" "$p" 2>/dev/null | grep -qx installed; then echo "Unexpected runtime package: $p"; exit 1; fi; done; python -m pip check; ffmpeg -version; turnserver --version'
+      - name: Inspect setuptools provenance
+        run: |
+          mkdir -p evidence
+          docker run --rm --network none --entrypoint sh fly-watcher:test -ec '
+            /usr/local/bin/python -m pip show setuptools pip
+            /opt/fw-venv/bin/python -m pip show setuptools pip
+            find /usr/local/lib /opt/fw-venv /usr/lib -iname "*setuptools*" -print
+            grep -R -n -I -E "setuptools[[:space:]]*(==|=|@|:)[[:space:]]*70\.3\.0|setuptools-70\.3\.0|pkg:pypi/setuptools@70\.3\.0" /usr/local/lib/python3.12 /opt/fw-venv/lib/python3.12 /usr/lib/python3 2>/dev/null | cut -c1-500 || true
+          ' > evidence/setuptools-provenance.txt 2>&1
+          cat evidence/setuptools-provenance.txt
       - name: Collect runtime licence and upstream source evidence
         run: |
           mkdir -p evidence
