@@ -23,14 +23,14 @@ jobs:
           docker run --rm --network none --entrypoint tar "$IMAGE" -czf - /usr/share/doc > audit/debian-notices.tar.gz
           docker run --rm --network none --entrypoint python "$IMAGE" -c 'import importlib.metadata as m,json; print(json.dumps([{"name":d.metadata.get("Name"),"version":d.version,"license":d.metadata.get("License"),"license_expression":d.metadata.get("License-Expression"),"classifiers":d.metadata.get_all("Classifier"),"notice_files":[str(f) for f in (d.files or []) if any(k in str(f).lower() for k in ("license","licence","copyright","notice"))]} for d in m.distributions()],indent=2))' > audit/python-licenses.json
       - name: Generate SBOM and scan exact image
-        uses: aquasecurity/trivy-action@0.34.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}
           format: cyclonedx
           output: audit/sbom.cdx.json
           exit-code: '0'
       - name: Vulnerability report
-        uses: aquasecurity/trivy-action@0.34.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}
           format: json
@@ -38,6 +38,8 @@ jobs:
           scanners: vuln
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           exit-code: '0'
+      - name: Collect actual FFmpeg build configuration
+        run: docker run --rm --network none --entrypoint ffmpeg "$IMAGE" -buildconf > audit/ffmpeg-build.txt 2>&1
       - name: Upload evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
