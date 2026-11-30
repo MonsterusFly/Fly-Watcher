@@ -1244,7 +1244,7 @@ async def setup_page():
 
 @app.get("/setup/status")
 async def setup_status():
-    return {"required":deployment.setup_required()}
+    return {"required":deployment.setup_required(),"addresses":await asyncio.to_thread(deployment.addresses) if deployment.setup_required() else [],"web_port":int(os.getenv("FW_WEB_PORT","8790"))}
 
 @app.post("/setup")
 async def setup_install(body:SetupRequest,request:Request):
@@ -1288,7 +1288,7 @@ async def deployment_service(body:ServiceAction,x_admin:str|None=Header(None)):
 
 @app.get("/version")
 async def build_version():
-    return {"version":app.version,"revision":os.getenv("FW_BUILD_SHA","local"),"channel":"unraid"}
+    return {"version":app.version,"revision":os.getenv("FW_BUILD_SHA","local"),"channel":os.getenv("FW_CHANNEL","unraid")}
 
 
 # Serialize recovery operations and quiesce live browser processes before copying.
