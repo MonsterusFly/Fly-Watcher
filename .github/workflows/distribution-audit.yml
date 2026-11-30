@@ -2,7 +2,11 @@ name: Distribution audit (no publication)
 on:
   push:
     branches: [release/distribution-audit]
+    paths: ['.github/workflows/distribution-audit.yml']
   workflow_dispatch:
+concurrency:
+  group: distribution-audit-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
