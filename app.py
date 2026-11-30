@@ -1228,7 +1228,7 @@ async def dashboard_join(body:DashboardJoin,request:Request,x_admin:str|None=Hea
 
 class SetupRequest(BaseModel):
     code: str=Field(max_length=128)
-    password: str=Field(min_length=12,max_length=128)
+    password: str=Field(min_length=1,max_length=128)
     network: deployment.Network
 
 class NetworkEdit(BaseModel):
