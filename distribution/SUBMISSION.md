@@ -1,0 +1,5 @@
+# Community Applications submission — draft
+Create MonsterusFly/Unraid-Templates with MIT LICENSE, README, ca_profile.xml, real icon and templates/fly-watcher.xml. Public only once ready. Repository does not exist or is inaccessible as of review. Copy prepared distribution/template-repo contents to its root, never submit placeholders.
+Official instructions: https://ca.unraid.net/submit/help and https://ca.unraid.net/submit/help/repository-xml .
+Before submission: review audit artifacts, resolve vulnerabilities and licence obligations, record exact registry digest, test native XML using fresh appdata and a free port, confirm all required checks. Promote only exact approved image. Validate and Scan at https://ca.unraid.net/submit/new and resolve all errors before submission. Verify icon and support URL, beta label, host networking rationale, no privileged mode, no docker socket, setup code and permission preparation. Provide support contact and maintain updates. Submit manually using maintainer account.
+Do not submit until all required checks pass. No moderator approval claimed.
