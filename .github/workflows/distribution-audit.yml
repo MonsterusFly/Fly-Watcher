@@ -22,6 +22,20 @@ jobs:
           docker run --rm --network none --entrypoint sh "$IMAGE" -c 'dpkg-query -W; python -m pip list --format=json; python -m pip check' > audit/inventory.txt
           docker run --rm --network none --entrypoint tar "$IMAGE" -czf - /usr/share/doc > audit/debian-notices.tar.gz
           docker run --rm --network none --entrypoint python "$IMAGE" -c 'import importlib.metadata as m,json; print(json.dumps([{"name":d.metadata.get("Name"),"version":d.version,"license":d.metadata.get("License"),"license_expression":d.metadata.get("License-Expression"),"classifiers":d.metadata.get_all("Classifier"),"notice_files":[str(f) for f in (d.files or []) if any(k in str(f).lower() for k in ("license","licence","copyright","notice"))]} for d in m.distributions()],indent=2))' > audit/python-licenses.json
+      - name: Validate draft template structure
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as E
+          from pathlib import Path
+          root=Path('distribution/template-repo')
+          r=E.parse(root/'templates/fly-watcher.xml').getroot()
+          assert r.findtext('Repository')=='ghcr.io/monsterusfly/fly-watcher:stable'
+          assert r.findtext('Network')=='host'
+          assert r.findtext('Privileged')=='false'
+          assert E.parse(root/'ca_profile.xml').findtext('Profile').strip()
+          E.parse(root/'icon.svg')
+          assert (root/'LICENSE').is_file()
+          PY
       - name: Generate SBOM and scan exact image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
