@@ -108,6 +108,23 @@ class Runtime:
                 lock.unlink()
                 log.info("Removed stale Chromium %s in room %s", name, self.rid)
 
+    def clear_firefox_locks(self, profile):
+        # Only under the runtime lock and exclusive appdata lock.
+        marker = os.fsencode(profile)
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit(): continue
+            try:
+                args = (proc/"cmdline").read_bytes().split(b"\x00")
+            except OSError:
+                continue
+            if marker in args and any(b"firefox" in arg for arg in args[:1]):
+                raise RuntimeError("Firefox profile has a live process; restart container")
+        for name in (".parentlock", "parent.lock", "lock"):
+            p = Path(profile)/name
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+                log.info("Removed stale Firefox %s in room %s", name, self.rid)
+
     async def ensure(self):
         self.last_used = time.monotonic()
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -136,6 +153,7 @@ class Runtime:
             restore=config["restore_tabs"] and not config["private"]
             homepage=config["homepage"]
             if self.kind == "firefox":
+                self.clear_firefox_locks(profile)
                 browser_management.firefox_startup(profile,config)
                 args = ["firefox-esr", "--no-remote", "--profile", profile]
                 if config["private"]: args.extend(["--private-window",homepage])
