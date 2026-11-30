@@ -1,7 +1,7 @@
 name: Build and publish Fly Watcher
 on:
   push:
-    branches: [release/ca-final]
+    branches: [release/security-hardening]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,14 +11,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   publish:
-    if: github.ref == 'refs/heads/release/ca-final'
+    if: github.ref == 'refs/heads/release/security-hardening'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Build candidate
-        run: docker buildx build --platform linux/amd64 --build-arg FW_BUILD_SHA="$GITHUB_SHA" --load -t fly-watcher:test .
+        run: docker buildx build --pull --no-cache --platform linux/amd64 --build-arg FW_BUILD_SHA="$GITHUB_SHA" --load -t fly-watcher:test .
       - name: Smoke test
         shell: bash
         run: |
@@ -74,16 +74,42 @@ jobs:
             if curl -fsS http://127.0.0.1:18792/health; then break; fi
             sleep 2
           done
-          curl -fsS http://127.0.0.1:18792/version | python3 -c 'import json,sys; assert json.load(sys.stdin)["channel"]=="rc-final"'
+          curl -fsS http://127.0.0.1:18792/version | python3 -c 'import json,sys; assert json.load(sys.stdin)["channel"]=="security-candidate"'
           docker run --rm --entrypoint sh fly-watcher:test -c 'dpkg-query -W; python -m pip list --format=json; python -m pip check' > dependency-inventory.txt
           python3 -c 'import xml.etree.ElementTree as E; r=E.parse("unraid/fly-watcher.xml").getroot(); assert r.findtext("Network")=="host"; assert r.findtext("Repository").endswith(":rc-final")'
       - uses: actions/upload-artifact@v4
         with:
           name: dependency-inventory
           path: dependency-inventory.txt
+      - name: Verify runtime excludes build packages
+        run: |
+          docker run --rm --entrypoint sh fly-watcher:test -ec 'for p in build-essential gcc g++ linux-libc-dev libavcodec-dev libavdevice-dev libavformat-dev; do if dpkg-query -W -f="\${db:Status-Status}" "$p" 2>/dev/null | grep -qx installed; then echo "Unexpected runtime package: $p"; exit 1; fi; done; python -m pip check; ffmpeg -version; turnserver --version'
+      - name: Generate security SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: fly-watcher:test
+          format: cyclonedx
+          output: security-sbom.cdx.json
+          exit-code: '0'
+      - name: Scan hardened candidate
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: fly-watcher:test
+          format: json
+          output: security-vulnerabilities.json
+          scanners: vuln
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '0'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-audit
+          path: |
+            security-sbom.cdx.json
+            security-vulnerabilities.json
       - name: Install manifest conversion tool
         run: sudo apt-get update && sudo apt-get install -y skopeo
-      - name: Publish tested image
+      - name: Publish test-only candidate (not approved for release)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -94,7 +120,7 @@ jobs:
           version=$(tr -d '\r\n' < VERSION)
           media=application/vnd.docker.distribution.manifest.v2+json
           echo "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          skopeo copy --format v2s2 --retry-times 3 docker-daemon:fly-watcher:test "docker://$image:sha-$GITHUB_SHA"
+          skopeo copy --format v2s2 --retry-times 3 docker-daemon:fly-watcher:test "docker://$image:security-sha-$GITHUB_SHA"
           token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er '.token')
           echo "::add-mask::$token"
           verify() {
@@ -109,7 +135,7 @@ jobs:
             echo "Verified revision $GITHUB_SHA; configuration $config" >&2
             printf '%s' "$config"
           }
-          candidate=$(verify "sha-$GITHUB_SHA")
+          candidate=$(verify "security-sha-$GITHUB_SHA")
           # Conversion can legitimately change the configuration digest. Compare
           # runtime content and metadata with the tested local image instead.
           docker image inspect fly-watcher:test > "$RUNNER_TEMP/fw-local.json"
@@ -121,8 +147,22 @@ jobs:
             .config.Entrypoint == $local[0][0].Config.Entrypoint and
             .config.WorkingDir == $local[0][0].Config.WorkingDir
           ' "$RUNNER_TEMP/fw-config.json" >/dev/null
-          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:rc-final-$GITHUB_SHA"
-          test "$(verify "rc-final-$GITHUB_SHA")" = "$candidate"
-          skopeo copy --preserve-digests "docker://$image:sha-$GITHUB_SHA" "docker://$image:rc-final"
-          test "$(verify rc-final)" = "$candidate"
-          echo "Published verified Docker Schema 2 manifests for $image:rc-final-$GITHUB_SHA, :sha-$GITHUB_SHA and :rc-final" >> "$GITHUB_STEP_SUMMARY"
+          skopeo copy --preserve-digests "docker://$image:security-sha-$GITHUB_SHA" "docker://$image:security-candidate-$GITHUB_SHA"
+          test "$(verify "security-candidate-$GITHUB_SHA")" = "$candidate"
+          skopeo copy --preserve-digests "docker://$image:security-sha-$GITHUB_SHA" "docker://$image:security-candidate"
+          test "$(verify security-candidate)" = "$candidate"
+          echo "Published TEST ONLY Docker Schema 2 manifests for $image:security-candidate-$GITHUB_SHA, :security-sha-$GITHUB_SHA and :security-candidate" >> "$GITHUB_STEP_SUMMARY"
+      - name: Enforce security release gate
+        run: |
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          d=json.load(open('security-vulnerabilities.json'))
+          assert d.get('Results'), 'No scan results'
+          findings=[v for r in d['Results'] for v in r.get('Vulnerabilities',[]) if v.get('Severity') in ('HIGH','CRITICAL')]
+          print('Package findings:',len(findings))
+          print('Distinct advisory IDs:',len({v['VulnerabilityID'] for v in findings}))
+          print('Package findings with fixes:',sum(bool(v.get('FixedVersion')) for v in findings))
+          print(Counter(v.get('PkgName') for v in findings))
+          if findings: raise SystemExit(1)
+          PY
