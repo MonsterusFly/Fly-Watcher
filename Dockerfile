@@ -1,7 +1,7 @@
 FROM python:3.12-slim-trixie AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config libavdevice-dev libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libswscale-dev libswresample-dev && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/requirements.txt
-RUN python -m venv /opt/fw-venv && /opt/fw-venv/bin/pip install --no-cache-dir --upgrade "pip>=26.2.0,<27" && /opt/fw-venv/bin/pip install --no-cache-dir --no-binary=av -r /tmp/requirements.txt && /opt/fw-venv/bin/pip check
+RUN python -m venv /opt/fw-venv && /opt/fw-venv/bin/pip install --no-cache-dir --upgrade "pip>=26.2.0,<27" "setuptools>=84.1.0,<85" && /opt/fw-venv/bin/pip install --no-cache-dir --no-binary=av -r /tmp/requirements.txt && /opt/fw-venv/bin/pip check
 
 # Build the upstream TURN server on the same Debian ABI as the runtime.
 FROM python:3.12-slim-trixie AS turn-builder
@@ -36,7 +36,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 COPY --from=turn-builder /turn-out/turnserver /usr/local/bin/turnserver
 COPY --from=turn-builder /turn-out/doc/ /usr/share/doc/coturn-upstream/
 COPY LICENSE /usr/share/doc/fly-watcher/LICENSE
-RUN /usr/local/bin/python -m pip install --no-cache-dir --upgrade "pip>=26.2.0,<27" \
+RUN /usr/local/bin/python -m pip install --no-cache-dir --upgrade "pip>=26.2.0,<27" "setuptools>=84.1.0,<85" \
     && ldd /usr/local/bin/turnserver > /tmp/fw-turn-ldd \
     && ! grep -q 'not found' /tmp/fw-turn-ldd \
     && turnserver --version \
