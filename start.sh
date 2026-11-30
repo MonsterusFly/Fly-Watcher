@@ -11,7 +11,7 @@ if ! test -w "${DATA_DIR:-/data}" || ! test -x "${DATA_DIR:-/data}" || { test -e
     exit 1
 fi
 # Keep the advisory lock open for the lifetime of the application.
-exec 9>"${DATA_DIR:-/data}/.fly-watcher.lock"
+exec 9>>"${DATA_DIR:-/data}/.fly-watcher.lock"
 if ! flock -n 9; then
     echo "ERROR: another Fly Watcher instance owns this appdata directory" >&2
     exit 1
