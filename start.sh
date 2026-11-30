@@ -10,6 +10,12 @@ if ! test -w "${DATA_DIR:-/data}" || ! test -x "${DATA_DIR:-/data}" || { test -e
     echo "ERROR: /data and rooms.db must be writable by UID 10001. Stop the container and run unraid/prepare-appdata.sh on its host data directory." >&2
     exit 1
 fi
+# Keep the advisory lock open for the lifetime of the application.
+exec 9>"${DATA_DIR:-/data}/.fly-watcher.lock"
+if ! flock -n 9; then
+    echo "ERROR: another Fly Watcher instance owns this appdata directory" >&2
+    exit 1
+fi
 python /app/recovery.py
 if ! pactl info >/dev/null 2>&1; then
     rm -f "$PULSE_RUNTIME_PATH/native" "$PULSE_RUNTIME_PATH/pid"
@@ -29,4 +35,4 @@ if ! pactl info >/dev/null 2>&1; then
     done
 fi
 pactl info
-exec uvicorn app:app --host "${FW_BIND_HOST:-0.0.0.0}" --port 8790 --proxy-headers --forwarded-allow-ips=127.0.0.1 --ws-max-size 16384
+exec uvicorn app:app --host "${FW_BIND_HOST:-0.0.0.0}" --port "${FW_WEB_PORT:-8790}" --proxy-headers --forwarded-allow-ips=127.0.0.1 --ws-max-size 16384
