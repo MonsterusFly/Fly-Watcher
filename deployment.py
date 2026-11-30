@@ -72,6 +72,8 @@ def setup_required():
     return not bool(load().get("admin_hash"))
 
 def validate(n):
+    web_port=int(os.getenv("FW_WEB_PORT","8790"))
+    if not n.enabled: return
     if n.local_ip:
         local=ipaddress.IPv4Address(n.local_ip)
         if str(local) not in addresses(): raise ValueError("Local IP must be assigned to an available interface")
@@ -80,7 +82,7 @@ def validate(n):
         if not public.is_global: raise ValueError("Public IPv4 address must be globally routable")
     if n.public_host and not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?",n.public_host): raise ValueError("Enter a hostname or IPv4 address without scheme or port")
     if n.relay_max<n.relay_min+15 or n.relay_max-n.relay_min>4095: raise ValueError("Relay range must contain 16 to 4096 ports")
-    if n.relay_min<=n.port<=n.relay_max or n.relay_min<=8790<=n.relay_max or n.port==8790: raise ValueError("TURN ports must not overlap the web port or each other")
+    if n.relay_min<=n.port<=n.relay_max or n.relay_min<=web_port<=n.relay_max or n.port==web_port: raise ValueError("TURN ports must not overlap the web port or each other")
     if n.enabled and not all((n.local_ip,n.public_host,n.public_ip)): raise ValueError("Remote streaming requires local IP, public hostname/IP and public IPv4 address")
 
 def network():
@@ -123,7 +125,12 @@ async def start():
         atomic(CONFIG,render(n,secret))
         process=await asyncio.create_subprocess_exec("turnserver","-c",str(CONFIG),stdout=None,stderr=None)
         await asyncio.sleep(.6)
-        if process.returncode is not None: raise RuntimeError("TURN exited during startup; check ports and address")
+        if process.returncode is not None: raise RuntimeError(f"TURN exited ({process.returncode}); check container logs, assigned local IP and TCP/UDP port {n.port}")
+        try:
+            reader,writer=await asyncio.wait_for(asyncio.open_connection(n.local_ip,n.port),3)
+            writer.close();await writer.wait_closed()
+        except (OSError,asyncio.TimeoutError) as e:
+            raise RuntimeError(f"TURN TCP listener unavailable at {n.local_ip}:{n.port}; check port conflicts and container logs") from e
         status.update(state="running",error=None)
     except Exception as e:
         if process and process.returncode is None:
@@ -177,4 +184,4 @@ async def test_turn():
 
 def health():
     n=network()
-    return {"network":n.model_dump(),"turn":dict(status),"addresses":addresses(),"setup_required":setup_required(),"web_port":8790}
+    return {"network":n.model_dump(),"turn":dict(status),"addresses":addresses(),"setup_required":setup_required(),"web_port":int(os.getenv("FW_WEB_PORT","8790"))}
