@@ -427,7 +427,7 @@ $('leave').onclick=async()=>{try{await api('/leave',{})}catch(e){}lobby()};
 async function frameLoop(){
  if(token&&!frameBusy&&($('live').hidden)){
   frameBusy=true;const current=token;
-  try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);setTimeout(frameLoop,200);return}const old=frameUrl;$('preview').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='JPEG fallback / no audio';}}
+  try{const r=await fetch('/browser/frame',{headers:{'X-Session':current},cache:'no-store'});if(!r.ok)throw Error('Browser unavailable ('+r.status+')');const blob=await r.blob();if(current===token){const next=URL.createObjectURL(blob);const probe=new Image();probe.src=next;try{await probe.decode()}catch(e){URL.revokeObjectURL(next);throw e}if(current!==token){URL.revokeObjectURL(next);setTimeout(frameLoop,200);return}const old=frameUrl;$('preview').src=next;frameUrl=next;if(old)setTimeout(()=>URL.revokeObjectURL(old),1000);$('frameStatus').textContent='WARNING: JPEG fallback — reduced frame rate, no audio';}}
   catch(e){$('frameStatus').textContent=e.message+' - retrying';}finally{frameBusy=false;}
  }
  setTimeout(frameLoop,$('transport').value==='rtc'&&peer?650:200);
@@ -644,8 +644,8 @@ async function connectStream(){
  p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
  p.oniceconnectionstatechange=()=>{if(peer===p)$('rtcStats').textContent='ICE: '+p.iceConnectionState};
  p.ontrack=e=>{if(peer===p)media.addTrack(e.track)};
- const timer=setTimeout(()=>{if(peer===p&&p.connectionState!=='connected'){streamRetry();$('rtcStats').textContent='WebRTC timed out; retrying with JPEG fallback'}},90000);
- p.onconnectionstatechange=()=>{if(peer!==p)return;$('rtcStats').textContent='WebRTC: '+p.connectionState+' / ICE: '+p.iceConnectionState;if(p.connectionState==='connected'){clearTimeout(timer);clearTimeout(disconnectedTimer);disconnectedTimer=null;retryCount=0;connectedMs=performance.now()-started;nextAttempt=0;$('live').hidden=false;$('preview').hidden=true;$('live').play().catch(()=>{});$('frameStatus').textContent='WebRTC connected';}else if(p.connectionState==='disconnected'){clearTimeout(disconnectedTimer);disconnectedTimer=setTimeout(()=>{if(peer===p&&p.connectionState==='disconnected')streamRetry()},3500)}else if(['failed','closed'].includes(p.connectionState)){clearTimeout(timer);streamRetry();}};
+ const timer=setTimeout(()=>{if(peer===p&&p.connectionState!=='connected'){streamRetry();$('rtcStats').textContent='WebRTC timed out; JPEG fallback has no audio'}},90000);
+ p.onconnectionstatechange=()=>{if(peer!==p)return;$('rtcStats').textContent='WebRTC: '+p.connectionState+' / ICE: '+p.iceConnectionState;if(p.connectionState==='connected'){clearTimeout(timer);clearTimeout(disconnectedTimer);disconnectedTimer=null;retryCount=0;connectedMs=performance.now()-started;nextAttempt=0;$('live').hidden=false;$('preview').hidden=true;$('frameStatus').textContent='WebRTC connected — live audio/video';$('live').play().catch(()=>{$('frameStatus').textContent='WebRTC connected — click video to allow playback'});}else if(p.connectionState==='disconnected'){clearTimeout(disconnectedTimer);disconnectedTimer=setTimeout(()=>{if(peer===p&&p.connectionState==='disconnected')streamRetry()},3500)}else if(['failed','closed'].includes(p.connectionState)){clearTimeout(timer);streamRetry();}};
  try{
   await p.setLocalDescription(await p.createOffer());
   if(p.iceGatheringState!=='complete')await new Promise((resolve,reject)=>{
