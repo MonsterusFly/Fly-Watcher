@@ -160,7 +160,7 @@ def stage_restore(data,key):
     stage=root/("stage-"+uuid.uuid4().hex);stage.mkdir(mode=0o700)
     try:
         with zipfile.ZipFile(p) as z:
-            if sum(i.file_size for i in z.infolist())+64*1024**2>shutil.disk_usage(root).free: raise ValueError("Insufficient staging space")
+            if 2*sum(i.file_size for i in z.infolist())+64*1024**2>shutil.disk_usage(root).free: raise ValueError("Insufficient staging space")
         m=verify(p,stage)
         if (stage/"rooms.db").exists():
             with sqlite3.connect(stage/"rooms.db") as db:
