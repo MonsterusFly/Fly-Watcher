@@ -1,7 +1,7 @@
 """Disposable CI container only. No production data or credentials."""
 import json, os, sys, urllib.request, time
 BASE="http://127.0.0.1:18791"
-PASSWORD="ci-only-password-12345"
+PASSWORD="x"  # Disposable CI only: exercise shortest permitted password.
 def call(path, body=None, token=None, raw=False):
     headers={"Content-Type":"application/json"}
     if token: headers["X-Admin"]=token
