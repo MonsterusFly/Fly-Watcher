@@ -11,6 +11,8 @@ import maintenance
 import administration
 import recovery
 import deployment
+import ldap_auth
+from fastapi.responses import RedirectResponse
 import branding
 import browser_management
 import json
@@ -45,6 +47,17 @@ CREATE TABLE IF NOT EXISTS quality(room TEXT PRIMARY KEY, height INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room TEXT, username TEXT, message TEXT, created REAL);
 """)
 sessions, controls, attempts = {}, {}, {}
+ldap_sessions=ldap_auth.Sessions()
+LDAP_COOKIE='fw_directory'
+def ldap_config():
+    return ldap_auth.Config.model_validate(deployment.load().get('ldap',{}))
+def directory_account(request):
+    return ldap_sessions.get(request.cookies.get(LDAP_COOKIE))
+def directory_session_valid(s):
+    if not ldap_config().enabled: return True
+    if s.get('emergency_admin'): return s.get('dashboard_token') in admin_sessions and admin_sessions[s['dashboard_token']]>time.time()
+    return ldap_sessions.get(s.get('directory_token')) is not None
+
 manager = Manager(data)
 PUBLIC_ORIGIN = os.getenv("FW_PUBLIC_ORIGIN","").rstrip("/")
 def origin_ok(origin, host, scheme):
@@ -56,6 +69,16 @@ def origin_ok(origin, host, scheme):
 async def security(request: Request, call_next):
     if request.method not in ("GET","HEAD","OPTIONS") and not origin_ok(request.headers.get("origin"),request.headers.get("host"),request.url.scheme):
         return Response("Origin denied",status_code=403)
+    # LDAP is an additional gate; existing room and administrator checks remain.
+    path=request.url.path
+    if ldap_config().enabled:
+        exempt=path in ('/health','/version','/setup/status','/setup','/login','/auth/login','/auth/status','/auth/logout','/administration','/administration/login') or path.startswith('/administration/')
+        # Administration routes retain their existing separate dashboard token checks.
+        if not exempt and not directory_account(request):
+            emergency=sessions.get(request.headers.get('x-session',''))
+            if not (emergency and emergency.get('emergency_admin') and directory_session_valid(emergency)):
+                if path=='/': return RedirectResponse('/login',status_code=303)
+                return Response('Directory login required',status_code=401,headers={'Cache-Control':'no-store'})
     # Bound JSON bodies without changing the existing API.
     if request.method == "POST":
         try:
@@ -85,8 +108,9 @@ async def startup():
             await asyncio.sleep(30)
             if not backup_busy: await manager.cleanup()
             now=time.time()
-            for token,s in list(sessions.items()):
-                if s['expires']<=now: sessions.pop(token,None)
+            ldap_sessions.purge()
+            for rid in {s['room'] for s in sessions.values() if s['expires']<=now or not directory_session_valid(s)}:
+                await disconnect_members(rid,lambda t,s:s['expires']<=now or not directory_session_valid(s))
             for key,(start,count) in list(attempts.items()):
                 if start<now-60: attempts.pop(key,None)
     app.state.reaper=asyncio.create_task(reaper())
@@ -125,7 +149,7 @@ def room(rid):
     return row
 def authenticate(token):
     s = sessions.get(token or "")
-    if not s or s["expires"] < time.time() or not db.execute("SELECT 1 FROM rooms WHERE id=?",(s["room"],)).fetchone() or settings(s["room"])["archived"]:
+    if not s or s["expires"] < time.time() or not directory_session_valid(s) or not db.execute("SELECT 1 FROM rooms WHERE id=?",(s["room"],)).fetchone() or settings(s["room"])["archived"]:
         raise HTTPException(401,"Session expired")
     return s
 def rate(request):
@@ -218,8 +242,10 @@ async def create(body:Create,request:Request):
 async def join(rid:str,body:Join,request:Request):
     rate(request)
     r=room(rid)
-    super_admin=super_password(body.password)
-    admin=super_admin or matches(body.password,r["admin_hash"])
+    account=directory_account(request) if ldap_config().enabled else None
+    if ldap_config().enabled and not account: raise HTTPException(401,"Directory login required")
+    super_admin=(account["role"]=="admin") if account else super_password(body.password)
+    admin=(account["role"] in ("admin","moderator")) if account else super_admin or matches(body.password,r["admin_hash"])
     user=matches(body.password,r["user_hash"])
     if not (admin or user): raise HTTPException(403,"Invalid password")
     if room_stopped(rid) or (not super_admin and server_limits()["maintenance"]): raise HTTPException(503,"Room temporarily unavailable")
@@ -228,6 +254,8 @@ async def join(rid:str,body:Join,request:Request):
     if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
     token=secrets.token_urlsafe(32)
     sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":body.username,"admin":admin,"super_admin":super_admin,"expires":time.time()+86400,"seen":time.time()}
+    if account:
+        sessions[token].update(username=account["display_name"],directory_token=request.cookies.get(LDAP_COOKIE),role=account["role"])
     return {"token":token}
 class Quality(BaseModel):
     height: Literal[480,720,1080] = 720
@@ -256,6 +284,7 @@ async def get_state(x_session:str|None=Header(None)):
 @app.post("/chat")
 async def chat(body:Chat,x_session:str|None=Header(None)):
     s=authenticate(x_session)
+    if s.get("role")=="viewer": raise HTTPException(403,"Viewer cannot chat")
     if time.time()-s.get("last_chat",0)<0.5: raise HTTPException(429,"Slow down")
     s["last_chat"]=time.time()
     db.execute("INSERT INTO chat(room,username,message,created) VALUES(?,?,?,?)",(s["room"],s["username"],body.message,time.time()))
@@ -265,6 +294,7 @@ async def chat(body:Chat,x_session:str|None=Header(None)):
 async def control(body:Control,x_session:str|None=Header(None)):
     s=authenticate(x_session)
     s["seen"]=time.time()
+    if s.get("role")=="viewer": raise HTTPException(403,"Viewer cannot control")
     c=state(s["room"])
     if c["owner"] is not None and not any(v["room"]==s["room"] and v["id"]==c["owner"] and v["expires"]>time.time() and v["seen"]>time.time()-30 for v in sessions.values()):
         c["owner"]=None
@@ -305,6 +335,7 @@ class BrowserInput(BaseModel):
     key: str = Field(default="",max_length=40)
     text: str = Field(default="",max_length=500)
 def allowed(s):
+    if s.get("role")=="viewer": return False
     c=state(s["room"])
     return c["owner"]==s["id"] or (c["shared"] and not c["locked"])
 # Remove retired extension choices without changing any other room settings.
@@ -422,7 +453,7 @@ async def browser_offer(body:Offer,x_session:str|None=Header(None)):
         async with runtime.lock:
             await runtime.ensure()
             if diagnostics.protection() and not any(v==s["id"] for v in runtime.stream.identities.values()): raise HTTPException(503,"Server memory pressure; try again later")
-            return await asyncio.wait_for(runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time(),s["id"]),timeout=60)
+            return await asyncio.wait_for(runtime.stream.offer(body,lambda: sessions.get(x_session) is s and s["expires"]>time.time() and directory_session_valid(s),s["id"]),timeout=60)
     except HTTPException:
         raise
     except Exception as e:
@@ -1222,7 +1253,7 @@ async def dashboard_join(body:DashboardJoin,request:Request,x_admin:str|None=Hea
     if len(sessions)>=512: raise HTTPException(503,"Session capacity reached")
     token=secrets.token_urlsafe(32)
     sessions[token]={"id":secrets.token_hex(8),"room":rid,"username":username,"admin":True,"super_admin":True,
-                     "expires":admin_sessions[x_admin],"seen":time.time()}
+                     "expires":admin_sessions[x_admin],"seen":time.time(),"emergency_admin":True,"dashboard_token":x_admin}
     administration.event("Super administrator joined a room")
     return {"token":token}
 
@@ -1230,6 +1261,7 @@ class SetupRequest(BaseModel):
     code: str=Field(max_length=128)
     password: str=Field(min_length=1,max_length=128)
     network: deployment.Network
+    ldap: ldap_auth.Config=Field(default_factory=ldap_auth.Config)
 
 class NetworkEdit(BaseModel):
     network: deployment.Network
@@ -1255,9 +1287,13 @@ async def setup_install(body:SetupRequest,request:Request):
     if not hmac.compare_digest(body.code,expected): raise HTTPException(403,"Invalid setup code")
     try: await asyncio.to_thread(deployment.validate,body.network)
     except ValueError as e: raise HTTPException(400,str(e))
+    if body.ldap.enabled:
+        if not secure_directory_request(request): raise HTTPException(400,"HTTPS required for LDAP setup")
+        try: await asyncio.to_thread(ldap_auth.test_connection,body.ldap)
+        except Exception: raise HTTPException(400,"LDAP connection or configuration failed")
     # Recheck after validation to prevent two simultaneous setup requests.
     if not deployment.setup_required(): raise HTTPException(409,"Setup already completed")
-    d=deployment.load();d["admin_hash"]=digest(body.password);d["network"]=body.network.model_dump()
+    d=deployment.load();d["admin_hash"]=digest(body.password);d["network"]=body.network.model_dump();d["ldap"]=body.ldap.model_dump()
     deployment.save(d);deployment.CODE.unlink(missing_ok=True)
     await deployment.apply(body.network)
     return {"ok":True}
@@ -1456,3 +1492,53 @@ async def recovery_import(request:Request,x_admin:str|None=Header(None)):
             return {"id":key,"scope":m["scope"]}
         except Exception as e: raise HTTPException(400,str(e)[:200])
         finally: tmp.unlink(missing_ok=True)
+
+# Directory credentials must travel over HTTPS; trusted reverse proxy configuration
+# is handled by the ASGI server, not arbitrary client-supplied forwarding headers.
+def secure_directory_request(request):
+    return request.url.scheme=="https"
+
+class DirectoryLogin(BaseModel):
+    username: str=Field(min_length=1,max_length=128)
+    password: str=Field(min_length=1,max_length=1024,repr=False)
+
+@app.get("/login")
+async def directory_login_page():
+    if not ldap_config().enabled: return RedirectResponse("/")
+    return FileResponse(Path(__file__).with_name("login.html"))
+
+@app.get("/auth/status")
+async def directory_status(request:Request):
+    a=directory_account(request)
+    return {"enabled":ldap_config().enabled,"account":{k:a[k] for k in ("display_name","username","role")} if a else None}
+
+@app.post("/auth/login")
+async def directory_login(body:DirectoryLogin,request:Request):
+    rate(request)
+    if not ldap_config().enabled: raise HTTPException(404,"Directory login disabled")
+    if not secure_directory_request(request): raise HTTPException(400,"HTTPS required")
+    config=ldap_config()
+    try:
+        a=await asyncio.to_thread(ldap_auth.identity,config,body.username,body.password)
+        if config!=ldap_config(): raise ldap_auth.DirectoryError("Configuration changed")
+        token=ldap_sessions.create(a)
+    except Exception: raise HTTPException(401,"Directory authentication failed")
+    previous=request.cookies.get(LDAP_COOKIE)
+    if previous:
+        ldap_sessions.revoke(previous)
+        for rid in {s["room"] for s in sessions.values() if s.get("directory_token")==previous}:
+            await disconnect_members(rid,lambda t,s:s.get("directory_token")==previous)
+    response=Response(json.dumps({"ok":True}),media_type="application/json")
+    response.set_cookie(LDAP_COOKIE,token,max_age=1800,secure=True,httponly=True,samesite="strict",path="/")
+    return response
+
+@app.post("/auth/logout")
+async def directory_logout(request:Request):
+    token=request.cookies.get(LDAP_COOKIE)
+    if token:
+        ldap_sessions.revoke(token)
+        for rid in {s["room"] for s in sessions.values() if s.get("directory_token")==token}:
+            await disconnect_members(rid,lambda t,s:s.get("directory_token")==token)
+    response=Response('{"ok":true}',media_type="application/json")
+    response.delete_cookie(LDAP_COOKIE,path="/",secure=True,httponly=True,samesite="strict")
+    return response
