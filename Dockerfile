@@ -27,7 +27,7 @@ LABEL org.opencontainers.image.source="https://github.com/MonsterusFly/Fly-Watch
 LABEL org.opencontainers.image.title="Fly Watcher"
 LABEL org.opencontainers.image.version="0.1.0-dev.6.2"
 ARG FW_BUILD_SHA=local
-ARG FW_CHANNEL=security-stage2
+ARG FW_CHANNEL=security-stage3
 ENV FW_CHANNEL=$FW_CHANNEL FW_WEB_PORT=8790
 LABEL org.opencontainers.image.revision=$FW_BUILD_SHA
 ENV FW_BUILD_SHA=$FW_BUILD_SHA
