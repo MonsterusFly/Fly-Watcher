@@ -13,12 +13,14 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Build patched Debian packages
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p evidence
-          docker run --rm -v "$PWD/evidence:/evidence" debian:trixie-slim sh -ec '
+          docker run --rm -v "$PWD/evidence:/evidence" debian:trixie-slim sh -exc '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
-            apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev git build-essential devscripts fakeroot
+            apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev git build-essential devscripts fakeroot quilt
             sed -i "s/^Types: deb$/Types: deb deb-src/" /etc/apt/sources.list.d/debian.sources
             apt-get update
             apt-get build-dep -y ffmpeg
@@ -27,19 +29,24 @@ jobs:
             apt-get source ffmpeg=7:7.1.5-0+deb13u1
             curl -fsSL --proto "=https" --max-time 120 https://code.ffmpeg.org/FFmpeg/FFmpeg/commit/24ad423d908cd595c983b6c503ddb0ee94901ba2.patch -o /evidence/upstream.patch
             echo "4c15381770dbfe194a4e1db88b5e903e7155a4c4f4f592c65d691e361aa47ce6  /evidence/upstream.patch" | sha256sum -c -
-            cd ffmpeg-7.1.5
+            src=$(find . -mindepth 1 -maxdepth 1 -type d -name "ffmpeg-*" -print)
+            test -d "$src"
+            cd "$src"
+            dpkg-parsechangelog -S Version > /evidence/source-version.txt
+            export QUILT_PATCHES=debian/patches
             git apply --check /evidence/upstream.patch
             cp /evidence/upstream.patch debian/patches/fly-watcher-CVE-2026-135736.patch
             echo fly-watcher-CVE-2026-135736.patch >> debian/patches/series
-            git apply /evidence/upstream.patch
-            printf "%s\n" fly-watcher-CVE-2026-135736.patch >> .pc/applied-patches
-            DEBFULLNAME="Fly Watcher" DEBEMAIL="build@localhost" dch --newversion "7:7.1.5-0+deb13u1+fw1" --distribution UNRELEASED "Backport CVE-2026-135736; experimental build, not release approved."
-            dpkg-buildpackage -us -uc -b -j2 > /evidence/build.log 2>&1 || { tail -n 100 /evidence/build.log; exit 1; }
+            quilt push -a
+            quilt applied > /evidence/applied-patches.txt
+            git apply --reverse --check /evidence/upstream.patch
+            DEBFULLNAME="Fly Watcher" DEBEMAIL="build@localhost" dch --force-distribution --newversion "7:7.1.5-0+deb13u1+fw1" --distribution UNRELEASED "Backport CVE-2026-135736; experimental build, not release approved."
+            dpkg-buildpackage -us -uc -j2 > /evidence/build.log 2>&1 || { tail -n 100 /evidence/build.log; exit 1; }
             cd ..
             cp ./*.deb /evidence/
-            cp ./*.buildinfo ./*.changes /evidence/
+            cp ./*.buildinfo ./*.changes ./*.dsc ./*.tar.* /evidence/
             sha256sum /evidence/*.deb > /evidence/package-sha256.txt
-          '
+          ' 2>&1 | tee evidence/preparation-and-build.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
