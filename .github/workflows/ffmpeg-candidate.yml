@@ -1,0 +1,231 @@
+name: Stage 3 patched FFmpeg candidate (test only)
+on:
+  push:
+    branches: [release/security-stage3]
+    paths: ['Dockerfile.ffmpeg-backport', 'distribution/ffmpeg-fw1.sha256', '.github/workflows/ffmpeg-candidate.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+  actions: read
+concurrency:
+  group: fly-watcher-ffmpeg-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/release/security-stage3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Retrieve and verify reviewed compilation artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_id=$(gh run list --workflow ffmpeg-backport-build.yml --branch release/security-stage3 --commit 30f5725be4275ea4333cc52a7b2511194d811510 --status success --json databaseId,number,headSha,conclusion --jq '.[] | select(.number == 3 and .conclusion == "success" and .headSha == "30f5725be4275ea4333cc52a7b2511194d811510") | .databaseId')
+          test -n "$run_id"
+          gh run download "$run_id" --name ffmpeg-backport-build --dir "$RUNNER_TEMP/fw1"
+          (cd "$RUNNER_TEMP/fw1"; sha256sum -c "$GITHUB_WORKSPACE/distribution/ffmpeg-fw1.sha256")
+          mkdir -p ffmpeg-runtime ffmpeg-source
+          while read -r hash file; do
+            case "$file" in
+              *.deb) cp "$RUNNER_TEMP/fw1/$file" ffmpeg-runtime/ ;;
+              *) cp "$RUNNER_TEMP/fw1/$file" ffmpeg-source/ ;;
+            esac
+          done < distribution/ffmpeg-fw1.sha256
+          cp distribution/ffmpeg-fw1.sha256 ffmpeg-source/
+          printf '%s\n' "$run_id" > ffmpeg-source/github-run-id.txt
+          test "$(find ffmpeg-runtime -name '*.deb' | wc -l)" -eq 9
+      - name: Build candidate
+        run: docker buildx build --pull --no-cache --platform linux/amd64 --build-arg FW_BUILD_SHA="$GITHUB_SHA" --load -t fly-watcher:test -f Dockerfile.ffmpeg-backport .
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name fw-smoke --init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true -p 127.0.0.1:18790:8790 fly-watcher:test
+          trap 'docker logs fw-smoke; docker rm -f fw-smoke' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18790/health; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18790/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ok"'
+          curl -fsS http://127.0.0.1:18790/setup/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["required"] is True'
+          curl -fsS http://127.0.0.1:18790/version | python3 -c 'import json,sys,os; assert json.load(sys.stdin)["revision"]==os.environ["GITHUB_SHA"]'
+          docker exec fw-smoke pactl info
+          docker exec fw-smoke sh -ec 'm=$(pactl load-module module-null-sink sink_name=fw_smoke rate=48000 channels=2); pactl list short sinks | grep fw_smoke; pactl unload-module "$m"'
+          docker exec fw-smoke test -s /data/setup-code
+          docker exec fw-smoke turnserver --version
+          curl -fsS http://127.0.0.1:18790/administration >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/administration/state)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/administration/recovery)" = 401
+      - name: Fresh bind-mount and recovery API integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          trap 'docker rm -f fw-rc-test >/dev/null 2>&1 || true; sudo rm -rf "$root"' EXIT
+          sudo install -d -m 0700 -o 10001 -g 10001 "$root/data"
+          docker run -d --name fw-rc-test --restart unless-stopped --init --shm-size=1g --cap-drop=ALL --security-opt=no-new-privileges:true -v "$root/data:/data" -p 127.0.0.1:18791:8790 fly-watcher:test
+          ready() {
+            for i in $(seq 1 60); do
+              if curl -fsS http://127.0.0.1:18791/health >/dev/null; then return; fi
+              sleep 2
+            done
+            docker logs fw-rc-test
+            return 1
+          }
+          ready
+          export FW_TEST_CODE=$(docker exec fw-rc-test cat /data/setup-code)
+          echo "::add-mask::$FW_TEST_CODE"
+          # A second instance must fail before touching the live database.
+          docker run --rm --init --cap-drop=ALL --security-opt=no-new-privileges:true -v "$root/data:/data" fly-watcher:test > "$root/lock-test.log" 2>&1 && exit 1
+          grep -F 'another Fly Watcher instance owns this appdata directory' "$root/lock-test.log"
+          python3 test_release_api.py create
+          python3 test_release_api.py verify
+          docker exec fw-rc-test pactl info
+      - name: Alternate web port and inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name fw-alt --init --cap-drop=ALL --security-opt=no-new-privileges:true -e FW_WEB_PORT=8791 -p 127.0.0.1:18792:8791 fly-watcher:test
+          trap 'docker rm -f fw-alt' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18792/health; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18792/version | python3 -c 'import json,sys; assert json.load(sys.stdin)["channel"]=="security-stage3-ffmpeg"'
+          docker run --rm --entrypoint sh fly-watcher:test -c 'dpkg-query -W; python -c "import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata.get(\"Name\"),d.version) for d in m.distributions())))"' > dependency-inventory.txt
+          python3 -c 'import xml.etree.ElementTree as E; r=E.parse("unraid/fly-watcher.xml").getroot(); assert r.findtext("Network")=="host"; assert r.findtext("Repository").endswith(":rc-final")'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dependency-inventory
+          path: dependency-inventory.txt
+      - name: Verify runtime excludes build packages
+        run: |
+          docker run --rm --entrypoint sh fly-watcher:test -ec 'for p in build-essential gcc g++ linux-libc-dev libavcodec-dev libavdevice-dev libavformat-dev; do if dpkg-query -W -f="\${db:Status-Status}" "$p" 2>/dev/null | grep -qx installed; then echo "Unexpected runtime package: $p"; exit 1; fi; done; python -c "import av,aiortc,fastapi,PIL,uvicorn"; ffmpeg -version; turnserver --version'
+      - name: Verify patched runtime and encoder availability
+        run: |
+          docker run --rm --network none --entrypoint sh fly-watcher:test -ec '
+            for p in ffmpeg libavcodec61 libavdevice61 libavfilter10 libavformat61 libavutil59 libpostproc58 libswresample5 libswscale8; do
+              test "$(dpkg-query -W -f="\${Version}" "$p")" = "7:7.1.5-0+deb13u1+fw1"
+            done
+            python -c "import av; print(av.library_versions); assert {\"x11grab\",\"pulse\"} <= av.formats_available"
+            ffmpeg -hide_banner -encoders
+          '
+      - name: Inspect setuptools provenance
+        run: |
+          mkdir -p evidence
+          docker run --rm --network none --entrypoint sh fly-watcher:test -ec '
+            /usr/local/bin/python -c "import importlib.util as u; print(u.find_spec(\"pip\"),u.find_spec(\"setuptools\"))"
+            /opt/fw-venv/bin/python -c "import importlib.util as u; print(u.find_spec(\"pip\"),u.find_spec(\"setuptools\"))"
+            find /usr/local/lib /opt/fw-venv /usr/lib -iname "*setuptools*" -print
+            grep -R -n -I -E "setuptools[[:space:]]*(==|=|@|:)[[:space:]]*70\.3\.0|setuptools-70\.3\.0|pkg:pypi/setuptools@70\.3\.0" /usr/local/lib/python3.12 /opt/fw-venv/lib/python3.12 /usr/lib/python3 2>/dev/null | cut -c1-500 || true
+          ' > evidence/setuptools-provenance.txt 2>&1
+          cat evidence/setuptools-provenance.txt
+      - name: Collect runtime licence and upstream source evidence
+        run: |
+          mkdir -p evidence
+          docker run --rm --network none --entrypoint sh fly-watcher:test -c 'dpkg-query -W -f="\${Package}\t\${Version}\t\${source:Package}\t\${source:Version}\n"; python -c "import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata.get(\"Name\"),d.version) for d in m.distributions())))"' > evidence/inventory.txt
+          docker run --rm --network none --entrypoint tar fly-watcher:test -czf - /usr/share/doc /opt/fw-venv/lib/python3.12/site-packages > evidence/notices-and-python-packages.tar.gz
+          docker run --rm --network none --entrypoint ffmpeg fly-watcher:test -buildconf > evidence/ffmpeg-build.txt 2>&1
+          docker run --rm --network none --entrypoint sh fly-watcher:test -c 'cat /usr/share/doc/coturn-upstream/commit.txt; sha256sum /usr/local/bin/turnserver; turnserver --version; ldd /usr/local/bin/turnserver' > evidence/coturn-provenance.txt 2>&1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage3-ffmpeg-licence-evidence
+          path: evidence/
+      - name: Generate security SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: fly-watcher:test
+          format: cyclonedx
+          output: security-sbom.cdx.json
+          exit-code: '0'
+      - name: Include source-built coturn in SBOM
+        run: |
+          docker run --rm --network none --entrypoint cat fly-watcher:test /usr/share/doc/coturn-upstream/version.txt > evidence/coturn-version.txt
+          docker run --rm --network none --entrypoint cat fly-watcher:test /usr/share/doc/coturn-upstream/commit.txt > evidence/coturn-commit.txt
+          docker run --rm --network none --entrypoint cat fly-watcher:test /usr/local/bin/turnserver > evidence/turnserver
+          python3 distribution/augment_sbom.py security-sbom.cdx.json evidence
+      - name: Scan hardened candidate
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: fly-watcher:test
+          format: json
+          output: security-vulnerabilities.json
+          scanners: vuln
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '0'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-audit-ffmpeg
+          path: |
+            security-sbom.cdx.json
+            security-sbom-enriched.cdx.json
+            security-vulnerabilities.json
+      - name: Record custom coturn coverage requirement
+        run: |
+          echo 'Custom source-built coturn must be evaluated against upstream advisories independently of Debian package scanning. Missing scanner detection does not establish safety.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Install manifest conversion tool
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Publish test-only candidate (not approved for release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          repo="${image#ghcr.io/}"
+          version=$(tr -d '\r\n' < VERSION)
+          media=application/vnd.docker.distribution.manifest.v2+json
+          echo "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --format v2s2 --retry-times 3 docker-daemon:fly-watcher:test "docker://$image:security-stage3-ffmpeg-sha-$GITHUB_SHA"
+          token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er '.token')
+          echo "::add-mask::$token"
+          verify() {
+            local tag="$1" manifest config
+            echo "Verifying Schema 2 manifest for $tag" >&2
+            manifest=$(curl -fsS --retry 3 -H "Authorization: Bearer $token" -H "Accept: $media" "https://ghcr.io/v2/$repo/manifests/$tag")
+            echo "$manifest" | jq '{schemaVersion,mediaType,config:.config.digest}' >&2
+            config=$(echo "$manifest" | jq -er --arg media "$media" 'select(.schemaVersion == 2 and .mediaType == $media) | .config.digest')
+            curl -fsSL --retry 3 -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repo/blobs/$config" -o "$RUNNER_TEMP/fw-config.json"
+            test "sha256:$(sha256sum "$RUNNER_TEMP/fw-config.json" | cut -d ' ' -f1)" = "$config"
+            jq -e --arg sha "$GITHUB_SHA" '.config.Labels["org.opencontainers.image.revision"] == $sha' "$RUNNER_TEMP/fw-config.json" >/dev/null
+            echo "Verified revision $GITHUB_SHA; configuration $config" >&2
+            printf '%s' "$config"
+          }
+          candidate=$(verify "security-stage3-ffmpeg-sha-$GITHUB_SHA")
+          # Conversion can legitimately change the configuration digest. Compare
+          # runtime content and metadata with the tested local image instead.
+          docker image inspect fly-watcher:test > "$RUNNER_TEMP/fw-local.json"
+          jq -e --slurpfile local "$RUNNER_TEMP/fw-local.json" '
+            .rootfs.diff_ids == $local[0][0].RootFS.Layers and
+            .config.Env == $local[0][0].Config.Env and
+            .config.Cmd == $local[0][0].Config.Cmd and
+            .config.User == $local[0][0].Config.User and
+            .config.Entrypoint == $local[0][0].Config.Entrypoint and
+            .config.WorkingDir == $local[0][0].Config.WorkingDir
+          ' "$RUNNER_TEMP/fw-config.json" >/dev/null
+          skopeo copy --preserve-digests "docker://$image:security-stage3-ffmpeg-sha-$GITHUB_SHA" "docker://$image:security-stage3-ffmpeg-$GITHUB_SHA"
+          test "$(verify "security-stage3-ffmpeg-$GITHUB_SHA")" = "$candidate"
+          skopeo copy --preserve-digests "docker://$image:security-stage3-ffmpeg-sha-$GITHUB_SHA" "docker://$image:security-stage3-ffmpeg"
+          test "$(verify security-stage3-ffmpeg)" = "$candidate"
+          echo "Published TEST ONLY Docker Schema 2 manifests for $image:security-stage3-ffmpeg-$GITHUB_SHA, :security-stage3-ffmpeg-sha-$GITHUB_SHA and :security-stage3-ffmpeg" >> "$GITHUB_STEP_SUMMARY"
+      - name: Enforce security release gate
+        run: |
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          d=json.load(open('security-vulnerabilities.json'))
+          assert d.get('Results'), 'No scan results'
+          findings=[v for r in d['Results'] for v in r.get('Vulnerabilities',[]) if v.get('Severity') in ('HIGH','CRITICAL')]
+          print('Package findings:',len(findings))
+          print('Distinct advisory IDs:',len({v['VulnerabilityID'] for v in findings}))
+          print('Package findings with fixes:',sum(bool(v.get('FixedVersion')) for v in findings))
+          print(Counter(v.get('PkgName') for v in findings))
+          if findings: raise SystemExit(1)
+          raise SystemExit('Independent coturn advisory coverage, FFmpeg backport assessment, libxml2 and licence review remain open')
+          PY
