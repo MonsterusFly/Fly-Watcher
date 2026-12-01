@@ -1,0 +1,64 @@
+name: Stage 3 security backport feasibility (no publication)
+on:
+  push:
+    branches: [release/security-stage3]
+    paths: ['.github/workflows/backport-feasibility.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backport-feasibility-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  feasibility:
+    if: github.ref == 'refs/heads/release/security-stage3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: ffmpeg
+            advisory: CVE-2026-135736
+            patch: https://code.ffmpeg.org/FFmpeg/FFmpeg/commit/24ad423d908cd595c983b6c503ddb0ee94901ba2.patch
+          - package: libxml2
+            advisory: CVE-2026-6653
+            patch: https://gitlab.gnome.org/GNOME/libxml2/-/commit/463bbeeca1805b5c4828f50d0fefc4eebaf620df.patch
+    steps:
+      - name: Download Debian source and verify patch applicability
+        env:
+          PACKAGE: ${{ matrix.package }}
+          ADVISORY: ${{ matrix.advisory }}
+          PATCH_URL: ${{ matrix.patch }}
+        run: |
+          mkdir -p evidence
+          docker run --rm -e PACKAGE -e ADVISORY -e PATCH_URL -v "$PWD/evidence:/evidence" debian:trixie-slim sh -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev git patch
+            sed -i "s/^Types: deb$/Types: deb deb-src/" /etc/apt/sources.list.d/debian.sources
+            apt-get update
+            mkdir /tmp/source
+            cd /tmp/source
+            apt-cache showsrc "$PACKAGE" > /evidence/source-metadata.txt
+            apt-get source "$PACKAGE"
+            curl --fail --location --proto "=https" --max-time 120 "$PATCH_URL" -o /evidence/upstream.patch
+            sha256sum /evidence/upstream.patch > /evidence/patch-sha256.txt
+            src=$(find . -mindepth 1 -maxdepth 1 -type d -print)
+            test -d "$src"
+            cd "$src"
+            dpkg-parsechangelog -S Version > /evidence/source-version.txt
+            git apply --stat /evidence/upstream.patch > /evidence/patch-stat.txt
+            if git apply --check /evidence/upstream.patch > /evidence/applicability.txt 2>&1; then
+              echo "APPLICABLE: review and compile required; no fix claim" >> /evidence/applicability.txt
+              git apply /evidence/upstream.patch
+            else
+              echo "NOT CLEANLY APPLICABLE: manual backport required" >> /evidence/applicability.txt
+              cat /evidence/applicability.txt
+              exit 1
+            fi
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backport-${{ matrix.package }}
+          path: evidence/
