@@ -35,6 +35,7 @@ jobs:
             dpkg-parsechangelog -S Version > /evidence/source-version.txt
             export QUILT_PATCHES=debian/patches
             git apply --check /evidence/upstream.patch
+            mkdir -p debian/patches
             cp /evidence/upstream.patch debian/patches/fly-watcher-CVE-2026-135736.patch
             echo fly-watcher-CVE-2026-135736.patch >> debian/patches/series
             quilt push -a
