@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+FROM ghcr.io/monsterusfly/fly-watcher:security-stage2-sha-ab3ffc88d10643497618adcc3ee54ae76fbf4f6a
+USER root
+RUN test "$FW_BUILD_SHA" = ab3ffc88d10643497618adcc3ee54ae76fbf4f6a
+RUN --mount=type=bind,source=ffmpeg-runtime,target=/tmp/ffmpeg-runtime,readonly \
+    apt-get update && apt-get install -y --no-install-recommends /tmp/ffmpeg-runtime/*.deb \
+    && for p in ffmpeg libavcodec61 libavdevice61 libavfilter10 libavformat61 libavutil59 libpostproc58 libswresample5 libswscale8; do \
+         test "$(dpkg-query -W -f='${Version}' "$p")" = '7:7.1.5-0+deb13u1+fw1' || exit 1; \
+       done \
+    && apt-get check && rm -rf /var/lib/apt/lists/*
+COPY ffmpeg-source/ /usr/share/doc/fly-watcher-ffmpeg-source/
+ARG FW_BUILD_SHA=local
+ENV FW_BUILD_SHA=$FW_BUILD_SHA FW_CHANNEL=security-stage3-ffmpeg
+LABEL org.opencontainers.image.revision=$FW_BUILD_SHA
+LABEL org.opencontainers.image.source="https://github.com/MonsterusFly/Fly-Watcher"
+USER watcher
+RUN python -c "import av,aiortc; assert {'x11grab','pulse'} <= av.formats_available; print(av.library_versions)"
+RUN ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -c:v libx264 -pix_fmt yuv420p -c:a aac /tmp/fw-media-test.mp4 \
+    && python -c "import av; c=av.open('/tmp/fw-media-test.mp4'); assert next(c.decode(video=0)).width==320; c.close(); c=av.open('/tmp/fw-media-test.mp4'); assert next(c.decode(audio=0)).sample_rate==48000; c.close()" \
+    && rm /tmp/fw-media-test.mp4
+RUN python -m unittest -v test_recovery
